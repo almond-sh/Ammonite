@@ -9,9 +9,14 @@ import scala.util.Try
 /** The JDWP agent the JVM of a session runs with, that the debugger attaches to */
 object Jdwp {
 
-  /** Whether the debugger should be enabled when not told otherwise: on Java >= 17 */
+  /**
+   * Whether the debugger should be enabled when not told otherwise: on Java 17 to 23
+   *
+   * From Java 24, the JDWP agent can only start listening on demand via `onthrow` (see
+   * [[javaOptions]]), that slows down exceptions until it does, so we leave it to users to opt in.
+   */
   def enabledByDefault: Boolean =
-    javaMajorVersion >= 17
+    javaMajorVersion >= 17 && javaMajorVersion < 24
 
   private def javaMajorVersion: Int = {
     val v = sys.props.getOrElse("java.specification.version", "1.8")
@@ -22,12 +27,31 @@ object Jdwp {
    * JVM options running a session with a JDWP agent, that listens on a random port of the
    * loopback interface, that [[listenerAddress]] can read back
    *
-   * From Java 9, the agent only starts listening when [[ensureListening]] is called (`onjcmd=y`),
-   * rather than when the JVM starts, so that the port is only open while a debugger gets attached:
-   * once a debugger is connected, the agent stops listening.
+   * From Java 9, the agent only starts listening when [[ensureListening]] is called, rather than
+   * when the JVM starts, so that the port is only open while a debugger gets attached: once a
+   * debugger is connected, the agent stops listening (any local user could connect to it, JDWP has
+   * no authentication).
+   *
+   * Up to Java 23, this relies on `onjcmd=y`. JDK 24 removed it (its JDWP agent refuses to start
+   * with it), so from Java 24, this relies on `onthrow`, that delays the initialization of the
+   * agent until an exception of a given class is thrown. Until then, throwing exceptions is slower
+   * (the agent checks the class of every exception thrown). `onthrow` requires `launch`, a command
+   * the agent runs once initialized, that we don't need, so we pass one that does nothing.
    */
   def javaOptions: Seq[String] =
-    if (javaMajorVersion >= 9)
+    javaOptions(javaMajorVersion, scala.util.Properties.isWin)
+
+  /** Same as [[javaOptions]], for a JVM of the passed Java version */
+  def javaOptions(javaMajorVersion: Int, isWindows: Boolean): Seq[String] =
+    if (javaMajorVersion >= 24) {
+      val launch = if (isWindows) "cmd.exe /c rem" else "true"
+      Seq(
+        "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:0,quiet=y," +
+          s"onthrow=${classOf[StartListening].getName},launch=$launch",
+        // to read the address the agent listens on
+        "--add-exports=java.base/jdk.internal.vm=ALL-UNNAMED"
+      )
+    } else if (javaMajorVersion >= 9)
       Seq(
         "-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:0,quiet=y,onjcmd=y",
         // to read the address the agent listens on
@@ -62,6 +86,12 @@ object Jdwp {
         startViaCommand().flatMap { _ =>
           fromAgent.toRight("JDWP agent started, but its address couldn't be read")
         }
+      case None if startsOnThrow =>
+        try throw new StartListening
+        catch {
+          case _: StartListening =>
+        }
+        fromAgent.toRight("JDWP agent should have started, but its address couldn't be read")
       case None =>
         commandLineAddress().flatMap(parseAddress)
           .toRight("Could not get the address of the JDWP agent")
@@ -70,6 +100,9 @@ object Jdwp {
 
   private def startsOnCommand: Boolean =
     jdwpArgs.exists(_.split(',').contains("onjcmd=y"))
+
+  private def startsOnThrow: Boolean =
+    jdwpArgs.exists(_.split(',').contains(s"onthrow=${classOf[StartListening].getName}"))
 
   /**
    * Runs the `VM.start_java_debugging` diagnostic command, like `jcmd <pid>
