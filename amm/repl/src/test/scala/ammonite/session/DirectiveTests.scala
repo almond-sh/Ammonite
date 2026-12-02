@@ -80,6 +80,29 @@ object DirectiveTests extends TestSuite {
         @ DirectiveIndirect.directiveIndirectVal
         res0: Int = 32675
       """)
+
+      test("fromExec") - check.session(s"""
+        @ import $$exec.amm.src.test.resources.importHooks.DirectiveScript
+
+        @ directiveScriptVal
+        res1: Int = 32674
+
+        @ Basic.basicValue
+        res2: Int = 31337
+      """)
+
+      test("fromPredef") {
+        val repl = new TestRepl {
+          override def predef = (
+            s"//> using script ${os.pwd / os.RelPath(hooksDir)}/Basic.sc\n",
+            Some(os.pwd / "predef.sc")
+          )
+        }
+        repl.session("""
+          @ Basic.basicValue
+          res0: Int = 31337
+        """)
+      }
     }
 
     test("dep") {

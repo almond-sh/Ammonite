@@ -156,6 +156,8 @@ class Interpreter(
   // process, so we cache it based on the source of the code and return the
   // same result every time it gets run in the same process
   val alreadyLoadedFiles = mutable.Map.empty[CodeSource, ScriptOutput.Metadata]
+  // imports brought by the using directives of the scripts in alreadyLoadedFiles
+  private val alreadyLoadedFilesDirectiveImports = mutable.Map.empty[CodeSource, Imports]
 
   val beforeExitHooks = mutable.Buffer.empty[Any => Any]
 
@@ -232,7 +234,7 @@ class Interpreter(
       // bundled into the main `eval.imports`: instead we pass `predefImports`
       // manually throughout, and keep `eval.imports` as a relatively-clean
       // listing which only contains the imports for code a user entered.
-      processModule(_, _, autoImport = false, "", _),
+      processModuleWithDirectiveImports(_, _, autoImport = false, "", _),
       imports => predefImports = predefImports ++ imports,
       watch
     ) match {
@@ -278,7 +280,7 @@ class Interpreter(
       Res.map(hooked) {
         case res: ImportHook.Result.Source =>
           for {
-            processed <- processModule(
+            processed <- processModuleWithDirectiveImports(
               res.code,
               res.codeSource,
               autoImport = false,
@@ -293,7 +295,12 @@ class Interpreter(
             // Only $exec imports merge the scope of the imported script into your enclosing
             // scope, but those are comparatively rare.
             if (!res.exec) res.hookImports
-            else processed.blockInfo.last.finalImports ++ res.hookImports
+            else {
+              val (metadata, directiveImports) = processed
+              directiveImports ++
+                metadata.blockInfo.lastOption.fold(Imports())(_.finalImports) ++
+                res.hookImports
+            }
           }
         case res: ImportHook.Result.ClassPath =>
           if (res.plugin) headFrame.addPluginClasspath(res.files.map(_.toNIO.toUri.toURL))
@@ -669,10 +676,32 @@ class Interpreter(
       extraCode: String,
       hardcoded: Boolean,
       moduleCodeWrapper: CodeWrapper = scriptCodeWrapper
-  ): Res[ScriptOutput.Metadata] = synchronized {
+  ): Res[ScriptOutput.Metadata] =
+    processModuleWithDirectiveImports(
+      code,
+      codeSource,
+      autoImport,
+      extraCode,
+      hardcoded,
+      moduleCodeWrapper
+    ).map(_._1)
+
+  /**
+   * Like [[processModule]], also returning the imports brought by the using directives of
+   * the module (like the wrappers of the scripts of `//> using script`)
+   */
+  def processModuleWithDirectiveImports(
+      code: String,
+      codeSource: CodeSource,
+      autoImport: Boolean,
+      extraCode: String,
+      hardcoded: Boolean,
+      moduleCodeWrapper: CodeWrapper = scriptCodeWrapper
+  ): Res[(ScriptOutput.Metadata, Imports)] = synchronized {
 
     alreadyLoadedFiles.get(codeSource) match {
-      case Some(x) => Res.Success(x)
+      case Some(x) =>
+        Res.Success((x, alreadyLoadedFilesDirectiveImports.getOrElse(codeSource, Imports())))
       case None =>
         val tag = Tag(
           Interpreter.cacheTag(code.getBytes),
@@ -733,7 +762,8 @@ class Interpreter(
             tag
           )
           alreadyLoadedFiles(codeSource) = metadata
-          metadata
+          alreadyLoadedFilesDirectiveImports(codeSource) = directiveImports
+          (metadata, directiveImports)
         }
     }
   }
