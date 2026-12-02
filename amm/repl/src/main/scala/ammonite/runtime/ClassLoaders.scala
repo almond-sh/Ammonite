@@ -45,6 +45,7 @@ class Frame(
   def version = version0
   def imports = imports0
   def classpath: Seq[java.net.URL] = classpath0
+
   /** Compiler plugin JARs added to this frame or its parents */
   def pluginClasspath: Seq[java.net.URL] = pluginClasspath0
   def usedEarlierDefinitions = usedEarlierDefinitions0
@@ -242,8 +243,11 @@ class SpecialClassLoader(
    */
   val newFileDict = mutable.Map.empty[String, Array[Byte]]
   def addClassFile(name: String, bytes: Array[Byte]) = {
-    val tuple = Left(name) -> bytes.sum.hashCode().toLong
-    classpathSignature0 = classpathSignature0 ++ Seq(tuple)
+    // the 64 first bits of an MD5 hash of the byte code (not bytes.sum, a Byte with only 256
+    // possible values, that let byte code changes go unnoticed in cache keys)
+    val hash = ByteBuffer.wrap(Util.md5Hash(Iterator(bytes))).getLong
+    val tuple = Left(name) -> hash
+    classpathSignature0 = classpathSignature0 :+ tuple
     newFileDict(name) = bytes
   }
   def findClassPublic(name: String) = findClass(name)
@@ -286,7 +290,7 @@ class SpecialClassLoader(
   def add(url: URL): Boolean =
     if (hasUrl(url)) false
     else {
-      classpathSignature0 = classpathSignature0 ++ Seq(jarSignature(url))
+      classpathSignature0 = classpathSignature0 :+ jarSignature(url)
       this.addURL(url)
       true
     }
@@ -304,7 +308,8 @@ class SpecialClassLoader(
     Right(url) -> lastModified
   }
 
-  private var classpathSignature0 = parentSignature
+  private var classpathSignature0: Vector[(Either[String, java.net.URL], Long)] =
+    parentSignature.toVector
   def classpathSignature: Seq[(Either[String, java.net.URL], Long)] = classpathSignature0
   def classpathHash(wd: Option[java.nio.file.Path]) = {
     Util.md5Hash(

@@ -1,7 +1,6 @@
 package ammonite.runtime
 
-import java.nio.file.FileAlreadyExistsException
-import java.nio.file.{Files, Paths}
+import java.nio.file.{Files, Paths, StandardCopyOption}
 
 import ammonite.repl.api.History
 import ammonite.util._
@@ -9,6 +8,7 @@ import ammonite.util.Util._
 import coursierapi.{Dependency, Module}
 
 import scala.util.Try
+import scala.util.control.NonFatal
 import scala.collection.mutable
 import scala.reflect.NameTransformer.encode
 
@@ -185,6 +185,36 @@ object Storage {
     }
   }
 
+  /** Suffix of the temporary files [[Folder]] writes, before moving them to their final path */
+  private val tmpSuffix = ".amm-tmp"
+
+  /**
+   * Writes a file via a temporary file moved to its final path, so that readers never see
+   * a partially written file, even if the process is killed while writing it
+   */
+  private def writeAtomically(path: os.Path, data: os.Source): Unit = {
+    os.makeDir.all(path / os.up)
+    val tmp = os.temp(
+      data,
+      dir = path / os.up,
+      prefix = "." + path.last + "-",
+      suffix = tmpSuffix,
+      deleteOnExit = false
+    )
+    try {
+      try Files.move(
+          tmp.toNIO,
+          path.toNIO,
+          StandardCopyOption.ATOMIC_MOVE,
+          StandardCopyOption.REPLACE_EXISTING
+        )
+      catch {
+        case _: java.nio.file.AtomicMoveNotSupportedException =>
+          Files.move(tmp.toNIO, path.toNIO, StandardCopyOption.REPLACE_EXISTING)
+      }
+    } finally Files.deleteIfExists(tmp.toNIO)
+  }
+
   class Folder(val dir: os.Path, isRepl: Boolean = true) extends Storage {
     def predef = if (isRepl) dir / "predef.sc" else dir / "predefScript.sc"
     // Each version puts its cache in a separate folder, to bust caches
@@ -202,9 +232,10 @@ object Storage {
     def getSessionId: Long = {
       try os.read(sessionFile).toLong
       catch {
-        case e: Throwable =>
-          val randomId = math.abs(util.Random.nextLong)
-          os.write.over(sessionFile, randomId.toString, createFolders = true)
+        case NonFatal(_) =>
+          // not math.abs, which leaves Long.MinValue negative
+          val randomId = util.Random.nextLong() & Long.MaxValue
+          writeAtomically(sessionFile, randomId.toString)
           randomId
       }
     }
@@ -219,13 +250,8 @@ object Storage {
         }
       }
 
-      def update(t: History): Unit = {
-        os.write.over(
-          historyFile,
-          upickle.default.stream(t.toVector, indent = 4),
-          createFolders = true
-        )
-      }
+      def update(t: History): Unit =
+        writeAtomically(historyFile, upickle.default.stream(t.toVector, indent = 4))
     }
 
     def classFilesListSave(
@@ -237,17 +263,10 @@ object Storage {
       val codeCacheDir =
         cacheDir / "scriptCaches" / filePathPrefix / tag.code / tag.env / tag.classPathWhitelistHash
 
-      os.makeDir.all(codeCacheDir)
-      try {
-        os.write.over(
-          codeCacheDir / classFilesOrder,
-          upickle.default.stream((tag, perBlockMetadata), indent = 4),
-          createFolders = true
-        )
-      } catch {
-        case _: FileAlreadyExistsException => // ignore
-        case t: Throwable => throw t
-      }
+      writeAtomically(
+        codeCacheDir / classFilesOrder,
+        upickle.default.stream((tag, perBlockMetadata), indent = 4)
+      )
     }
 
     def readJson[T: upickle.default.Reader](path: os.Path): Option[T] = {
@@ -255,7 +274,7 @@ object Storage {
         val fileData = os.read(path)
         val parsed = upickle.default.read[T](fileData)
         Some(parsed)
-      } catch { case e: Throwable => None }
+      } catch { case NonFatal(_) => None }
     }
 
     def classFilesListLoad(filePathPrefix: os.SubPath, tag: Tag): Option[ScriptOutput] = {
@@ -287,16 +306,17 @@ object Storage {
         ) / tag.code / tag.env / tag.classPathWhitelistHash
       }
 
-      os.makeDir.all(tagCacheDir)
-      os.write.over(
-        tagCacheDir / metadataFile,
-        upickle.default.stream((tag, data.imports), indent = 4),
-        createFolders = true
-      )
+      // The metadata file is what makes compileCacheLoad consider the cache valid, so it's
+      // written last, once all class files are there. Files are written atomically, so that
+      // runs interrupted while writing them, or reading them concurrently, don't see
+      // truncated files.
       data.classFiles.foreach { case (name, bytes) =>
-        os.write.over(tagCacheDir / name.split('/'), bytes, createFolders = true)
+        writeAtomically(tagCacheDir / name.split('/'), bytes)
       }
-
+      writeAtomically(
+        tagCacheDir / metadataFile,
+        upickle.default.stream((tag, data.imports), indent = 4)
+      )
     }
 
     def compileCacheLoad(path: String, tag: Tag): Option[CompileCache] = {
@@ -315,16 +335,20 @@ object Storage {
       }
     }
 
-    def loadClassFiles(cacheDir: os.Path): Option[ClassFiles] = {
-      val classFiles = os.walk(cacheDir).filter(os.isFile(_)).toVector
+    def loadClassFiles(cacheDir: os.Path): Option[ClassFiles] =
       Try {
-        val data = classFiles.map { case file =>
-          val className = (file relativeTo cacheDir).toString
-          (className, os.read.bytes(file))
-        }
-        data
+        os.walk(cacheDir)
+          .filter { file =>
+            file != cacheDir / metadataFile &&
+            !file.last.endsWith(tmpSuffix) &&
+            os.isFile(file)
+          }
+          .toVector
+          .map { file =>
+            val className = (file relativeTo cacheDir).toString
+            (className, os.read.bytes(file))
+          }
       }.toOption
-    }
 
     val ivyCache = new StableRef[IvyMap] {
       def apply() = {
@@ -338,9 +362,8 @@ object Storage {
         // Check that cached files exist
         map.filter(_._2.forall(str => Files.exists(Paths.get(str)))).asInstanceOf[IvyMap]
       }
-      def update(map: IvyMap) = {
-        os.write.over(ivyCacheFile, upickle.default.stream(map, indent = 4), createFolders = true)
-      }
+      def update(map: IvyMap) =
+        writeAtomically(ivyCacheFile, upickle.default.stream(map, indent = 4))
     }
 
     def loadPredef = {
