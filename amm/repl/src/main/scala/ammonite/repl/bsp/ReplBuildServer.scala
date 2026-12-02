@@ -33,6 +33,29 @@ class ReplBuildServer(session: ReplBspSession, onExit: () => Unit) extends Build
     with ScalaScriptBuildServer {
   import ReplBuildServer._
 
+  @volatile private var initialized = false
+  @volatile private var shutdown = false
+
+  /**
+   * Whether the client can be sent notifications: once it sent `build/initialized`, and until
+   * it sends `build/shutdown`
+   */
+  def acceptsNotifications: Boolean =
+    initialized && !shutdown
+
+  /** Answers a request, unless the client asked us to shut down already */
+  private def future[T](t: => T): CompletableFuture[T] =
+    if (shutdown)
+      failed(new ResponseErrorException(
+        new ResponseError(
+          ResponseErrorCode.InvalidRequest,
+          "Build server is shutting down",
+          null
+        )
+      ))
+    else
+      completed(t)
+
   def buildInitialize(params: InitializeBuildParams): CompletableFuture[InitializeBuildResult] =
     future {
       val capabilities = new BuildServerCapabilities
@@ -48,9 +71,12 @@ class ReplBuildServer(session: ReplBspSession, onExit: () => Unit) extends Build
       capabilities.setCanReload(true)
       new InitializeBuildResult("ammonite", ammonite.Constants.version, bspVersion, capabilities)
     }
-  def onBuildInitialized(): Unit = ()
-  def buildShutdown(): CompletableFuture[Object] =
-    future(null)
+  def onBuildInitialized(): Unit =
+    initialized = true
+  def buildShutdown(): CompletableFuture[Object] = {
+    shutdown = true
+    completed(null)
+  }
   def onBuildExit(): Unit =
     onExit()
 
@@ -240,14 +266,17 @@ object ReplBuildServer {
     ReplBspSession.uri(path.toNIO)
 
   // All our answers are computed quickly from in-memory data, no need to off-load them
-  private def future[T](t: => T): CompletableFuture[T] =
+  private def completed[T](t: => T): CompletableFuture[T] =
     try CompletableFuture.completedFuture(t)
     catch {
-      case NonFatal(e) =>
-        val f = new CompletableFuture[T]
-        f.completeExceptionally(e)
-        f
+      case NonFatal(e) => failed(e)
     }
+
+  private def failed[T](e: Throwable): CompletableFuture[T] = {
+    val f = new CompletableFuture[T]
+    f.completeExceptionally(e)
+    f
+  }
 
   private def notSupported[T](method: String): CompletableFuture[T] = {
     val f = new CompletableFuture[T]

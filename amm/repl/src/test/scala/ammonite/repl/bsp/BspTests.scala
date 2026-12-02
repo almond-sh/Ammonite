@@ -111,6 +111,66 @@ object BspTests extends TestSuite {
       if (bspSupported) frames()
       else "Disabled on Java < 17"
     }
+    test("lifecycle") {
+      if (bspSupported) lifecycle()
+      else "Disabled on Java < 17"
+    }
+    test("existingFile") {
+      if (bspSupported) existingFile()
+      else "Disabled on Java < 17"
+    }
+  }
+
+  def lifecycle(): Unit =
+    withSession { (repl, sessionDir, server, client) =>
+      val frame0 = targetId(sessionDir, 0)
+
+      // requests are rejected after build/shutdown
+      server.buildShutdown().get(10L, TimeUnit.SECONDS)
+      val res =
+        try {
+          server.workspaceBuildTargets().get(10L, TimeUnit.SECONDS)
+          None
+        } catch {
+          case e: java.util.concurrent.ExecutionException => Some(e)
+        }
+      assert(res.nonEmpty)
+    }
+
+  def existingFile(): Unit = {
+    val tmpDir = os.temp.dir(prefix = "amm-bsp-tests")
+    try {
+      val repl = new TestRepl(sessionDirectory = Some(tmpDir / "session"))
+      val session = new ReplBspSession(
+        () => repl.sess0.liveFrames,
+        repl.frameOutputs.get,
+        repl.scalaVersion,
+        repl.interp.scalacOptions,
+        Classpath.classpath(repl.initialClassLoader)
+      )
+      // a file passed by mistake as socket path isn't removed
+      val file = tmpDir / "not-a-socket"
+      os.write(file, "important")
+      val res =
+        try {
+          ReplBspServer.start(file.toString, session).close()
+          None
+        } catch {
+          case e: java.io.IOException => Some(e)
+        }
+      assert(res.nonEmpty)
+      assert(os.read(file) == "important")
+
+      // the socket is only accessible to the current user
+      if (!scala.util.Properties.isWin) {
+        val socket = tmpDir / "bsp.sock"
+        val server = ReplBspServer.start(socket.toString, session)
+        try {
+          val perms = os.perms(socket, followLinks = false).toString
+          assert(perms == "rw-------")
+        } finally server.close()
+      }
+    } finally os.remove.all(tmpDir)
   }
 
   def frames(): Unit =
