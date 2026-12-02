@@ -28,17 +28,31 @@ object Lexer {
    * @param lineNum
    *   0-indexed line number of this line in the original file
    * @param lineStartOffset
-   *   absolute offset of the first character of this line in the original file
+   *   absolute offset of the first character of `lineText` (its `//>`) in the original file
+   * @param column
+   *   0-indexed column of the first character of `lineText` in the original file
+   * @param usingShift
+   *   number of characters to add to indices from `using` onwards in `lineText`, to get indices
+   *   in the original line (if `lineText` was normalized to have a single space between `//>`
+   *   and `using`)
    * @return
    *   tokens produced from this line, ending with [[Token.Newline]]
    */
-  def tokenize(lineText: String, lineNum: Int, lineStartOffset: Int): Seq[Token] = {
+  def tokenize(
+      lineText: String,
+      lineNum: Int,
+      lineStartOffset: Int,
+      column: Int = 0,
+      usingShift: Int = 0
+  ): Seq[Token] = {
     val chars = lineText.toCharArray
     val length = chars.length
     val buf = mutable.ArrayBuffer.empty[Token]
 
-    def pos(col: Int): Position =
-      Position(lineNum, col, lineStartOffset + col)
+    def pos(col: Int): Position = {
+      val originalCol = if (col >= 4) col + usingShift else col
+      Position(lineNum, column + originalCol, lineStartOffset + originalCol)
+    }
 
     // Skip `//> ` (4 chars). The first character of useful content starts at col 4.
     var col = 4

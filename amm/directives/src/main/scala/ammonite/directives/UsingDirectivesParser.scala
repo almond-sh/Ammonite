@@ -27,7 +27,13 @@ object UsingDirectivesParser {
 
     val allTokens = mutable.ArrayBuffer.empty[Token]
     for (line <- extracted.directiveLines)
-      allTokens ++= Lexer.tokenize(line.content, line.lineNum, line.lineStartOffset)
+      allTokens ++= Lexer.tokenize(
+        line.content,
+        line.lineNum,
+        line.lineStartOffset,
+        line.column,
+        line.usingShift
+      )
 
     allTokens += Token.Eof(
       extracted.directiveLines.lastOption

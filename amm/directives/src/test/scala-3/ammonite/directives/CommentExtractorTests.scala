@@ -386,3 +386,65 @@ class CommentExtractorTests:
     assertEquals(src.length, r.codeOffset)
     assertEquals(0, r.diagnostics.length)
   }
+
+  @Test def code_after_multi_line_block_comment_keeps_line_numbers(): Unit = {
+    val src =
+      """/* a
+        | * b
+        | */ val x = 1
+        |//> using scala 3
+        |""".stripMargin
+    val r = extract(src)
+    assertEquals(0, r.directiveLines.length)
+    assertEquals(0, r.codeOffset)
+    assertEquals(1, r.diagnostics.length)
+    assertEquals(3, r.diagnostics.head.position.line)
+  }
+
+  @Test def several_block_comments_on_a_line(): Unit = {
+    val src =
+      """/* a */ /* b */ // c
+        |//> using scala 3
+        |""".stripMargin
+    val r = extract(src)
+    assertEquals(1, r.directiveLines.length)
+    assertEquals(1, r.directiveLines.head.lineNum)
+    assertEquals(0, r.diagnostics.length)
+  }
+
+  @Test def using_needs_to_be_followed_by_a_space(): Unit = {
+    val src =
+      """//> usingFoo bar
+        |val x = 1
+        |//> usingFoo bar
+        |""".stripMargin
+    val r = extract(src)
+    assertEquals(0, r.directiveLines.length)
+    assertEquals(0, r.codeOffset)
+    assertEquals(0, r.diagnostics.length)
+  }
+
+  @Test def several_shebang_lines_are_skipped(): Unit = {
+    val src =
+      """#! /usr/bin/env nix-shell
+        |#! nix-shell -i amm
+        |//> using scala 3
+        |""".stripMargin
+    val r = extract(src)
+    assertEquals(1, r.directiveLines.length)
+    assertEquals(2, r.directiveLines.head.lineNum)
+    assertEquals(0, r.diagnostics.length)
+  }
+
+  @Test def shebang_header_up_to_bang_hash_line_is_skipped(): Unit = {
+    val src =
+      """#!/bin/sh
+        |exec amm "$0" "$@"
+        |!#
+        |//> using scala 3
+        |""".stripMargin
+    val r = extract(src)
+    assertEquals(1, r.directiveLines.length)
+    assertEquals(3, r.directiveLines.head.lineNum)
+    assertEquals(0, r.diagnostics.length)
+  }
