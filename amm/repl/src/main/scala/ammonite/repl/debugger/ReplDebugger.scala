@@ -86,6 +86,7 @@ final class ReplDebugger(
     val classPath = DebugAdapter.classPath(ammoniteVersion, repositories())
     log.debug(s"Debug adapter class path: ${classPath.mkString(File.pathSeparator)}")
     val frames0 = frames()
+    adapterLayout = Some(layout(frames0))
     val sessionClassPath =
       (frames0.flatMap(_.classpath) ++ Classpath.classpath(initialClassLoader))
         .flatMap(u => Try(new File(u.toURI)).toOption)
@@ -118,6 +119,40 @@ final class ReplDebugger(
       log
     )
   }
+
+  /**
+   * The frames and class path the debug adapter was started with: it only reads them when it
+   * attaches, see [[restartIfOutdated]]
+   */
+  @volatile private var adapterLayout = Option.empty[Seq[(Int, Seq[String])]]
+
+  private def layout(frames0: Seq[Frame]): Seq[(Int, Seq[String])] =
+    frames0.map(f => (f.id, f.classpath.map(_.toExternalForm)))
+
+  /**
+   * Starts a new debug adapter if frames were created (like by `repl.sess.save()`) or JARs
+   * were added to the class path (like via `import $ivy` or `//> using dep`) since the current
+   * one started
+   *
+   * The debug adapter only reads them when it attaches, so it wouldn't find the sources of the
+   * classes of the new frames, nor be able to compile expressions using them or the new JARs
+   * otherwise. Breakpoints are kept. Only done when no thread is stopped, as restarting
+   * resumes them.
+   */
+  private def restartIfOutdated(): Unit =
+    if (
+      core.isStarted && core.stoppedThreads.isEmpty &&
+      adapterLayout.exists(_ != layout(frames()))
+    ) {
+      log.debug("Frames or class path changed, restarting the debug adapter")
+      try await(core.detach())
+      catch {
+        case NonFatal(e) =>
+          log.debug("Error disconnecting the debug adapter", e)
+      }
+      // core isn't started any more, so this starts a new adapter
+      startInBackground()
+    }
 
   // Breakpoints
 
@@ -367,6 +402,7 @@ final class ReplDebugger(
         sourceCache(s.path.toString) = code.linesIterator.toVector
       }
     running = true
+    restartIfOutdated()
     // the breakpoints of the command are only set if the debugger is started
     if (lock.synchronized(breakpoints0.nonEmpty))
       try ensureStarted()

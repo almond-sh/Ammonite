@@ -792,7 +792,20 @@ final class SessionDebugger(
     }
 
   /** Disconnects the debug adapter, without terminating the session */
-  def disconnect(args: ujson.Obj = ujson.Obj()): Future[ujson.Obj] = {
+  def disconnect(args: ujson.Obj = ujson.Obj()): Future[ujson.Obj] =
+    disconnect0(args, keepBreakpoints = false)
+
+  /**
+   * Disconnects the debug adapter, keeping the breakpoints of inputs, that the next
+   * [[initialize]] and [[attach]] (with a new debug adapter) set again
+   *
+   * The debug adapter reads the class path of the session (to compile expressions, find the
+   * sources of classes, …) when it attaches: this allows to start a new one once it changed.
+   */
+  def detach(): Future[ujson.Obj] =
+    disconnect0(ujson.Obj(), keepBreakpoints = true)
+
+  private def disconnect0(args: ujson.Obj, keepBreakpoints: Boolean): Future[ujson.Obj] = {
     val args0 = ujson.Obj.from(args.value)
     // Never terminate the session
     args0("terminateDebuggee") = false
@@ -802,7 +815,8 @@ final class SessionDebugger(
       case _ =>
         val former = lock.synchronized {
           started = false
-          breakpoints0.clear()
+          if (!keepBreakpoints)
+            breakpoints0.clear()
           stoppedThreads0.clear()
           clearStepState()
           val former = adapterOpt
