@@ -103,7 +103,10 @@ object DirectiveCompletion {
         valueStart = idx + 1
       } else if (Character.isWhitespace(c))
         inValue = false
-      else if (c == ',' && (idx + 1 >= line.length || Character.isWhitespace(line.charAt(idx + 1))))
+      else if (c == ',' && idx + 1 < line.length && Character.isWhitespace(line.charAt(idx + 1)))
+        // a comma at the cursor might be followed by more characters of the same value
+        // (like Coursier attributes, as in `org::name:1.0,url=…`), so it only ends the
+        // value if followed by a space
         inValue = false
       else if (!inValue) {
         inValue = true

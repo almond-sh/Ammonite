@@ -99,4 +99,15 @@ class DirectiveCompletionTests {
     assertEquals(None, find("//> using dep org.typelevel::cats-core:2.12.0\nval n = Lis|"))
     assertEquals(None, find("// using dep org.typelevel::cats-co|"))
   }
+
+  @Test def trailing_comma(): Unit = {
+    assertEquals(
+      Some(Value("dep", 14, "org::name:1.0,")),
+      find("//> using dep org::name:1.0,|")
+    )
+    assertEquals(
+      Some(Value("dep", 29, "")),
+      find("//> using dep org::name:1.0, |")
+    )
+  }
 }
