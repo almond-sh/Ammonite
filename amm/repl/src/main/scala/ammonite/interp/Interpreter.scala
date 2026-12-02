@@ -878,41 +878,41 @@ class Interpreter(
           )
         }
 
-        val cachedLoaded = for {
-          (classFiles, blockMetadata) <- blocks.head
-          // We don't care about the results of resolving the import hooks;
-          // Assuming they still *can* be resolved, the `envHash` check will
-          // ensure re-compile this block if the contents of any import hook
-          // changes
-          if resolveImportHooks(
+        val cachedLoaded = blocks.head.map { case (classFiles, blockMetadata) =>
+          // Import hooks are resolved again, so that their dependencies are loaded, and their
+          // scripts are run. If the contents of any import hook changed, the `envHash` check
+          // ensures the block is re-compiled, with the freshly resolved import hooks. If they
+          // can't be resolved anymore, this fails right away, without resolving them a second
+          // time below.
+          resolveImportHooks(
             blockMetadata.hookInfo.trees,
             blockMetadata.hookInfo.stmts,
             codeSource,
             scriptCodeWrapper.wrapperPath
-          ).isInstanceOf[Res.Success[_]]
-        } yield {
-          val envHash = Interpreter.cacheTag(evalClassloader.classpathHash(codeSource.path))
-          // usedEarlierDefinitions is missing from caches written by older versions, and
-          // is needed to run class-based blocks: re-compile in that case
-          if (
-            envHash != blockMetadata.id.tag.env ||
-            blockMetadata.usedEarlierDefinitions.isEmpty
-          ) {
-            compileRunBlock(blockMetadata.leadingSpaces, blockMetadata.hookInfo)
-          } else {
-            // read by class-based wrappers when they're instantiated, via InterpBridge
-            headFrame.usedEarlierDefinitions = blockMetadata.usedEarlierDefinitions.get
-            compilerManager.addToClasspath(classFiles)
-            // no source here, we only have the byte code from the cache
-            for (outputs <- frameOutputs)
-              outputs.addClassFiles(headFrame, classFiles)
+          ).flatMap { hookInfo =>
+            val envHash = Interpreter.cacheTag(evalClassloader.classpathHash(codeSource.path))
+            // usedEarlierDefinitions is missing from caches written by older versions, and
+            // is needed to run class-based blocks: re-compile in that case
+            if (
+              envHash != blockMetadata.id.tag.env ||
+              blockMetadata.usedEarlierDefinitions.isEmpty
+            ) {
+              compileRunBlock(blockMetadata.leadingSpaces, hookInfo)
+            } else {
+              // read by class-based wrappers when they're instantiated, via InterpBridge
+              headFrame.usedEarlierDefinitions = blockMetadata.usedEarlierDefinitions.get
+              compilerManager.addToClasspath(classFiles)
+              // no source here, we only have the byte code from the cache
+              for (outputs <- frameOutputs)
+                outputs.addClassFiles(headFrame, classFiles)
 
-            val cls = eval.loadClass(blockMetadata.id.wrapperPath, classFiles)
-            val evaluated =
-              try cls.map(eval.evalMain(_, evalClassloader))
-              catch Evaluator.userCodeExceptionHandler
+              val cls = eval.loadClass(blockMetadata.id.wrapperPath, classFiles)
+              val evaluated =
+                try cls.map(eval.evalMain(_, evalClassloader))
+                catch Evaluator.userCodeExceptionHandler
 
-            evaluated.map(_ => blockMetadata)
+              evaluated.map(_ => blockMetadata)
+            }
           }
         }
 
