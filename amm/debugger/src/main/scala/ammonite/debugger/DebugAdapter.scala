@@ -16,29 +16,46 @@ import scala.jdk.CollectionConverters._
  */
 final class DebugAdapter private (instance: AnyRef) {
 
+  import DebugAdapter.invoke
+
   private def method(name: String, params: Class[_]*) =
     instance.getClass.getMethod(name, params: _*)
 
   /** Where its DAP server listens */
-  val uri: URI = new URI(method("uri").invoke(instance).asInstanceOf[String])
+  val uri: URI = new URI(invoke(method("uri"), instance).asInstanceOf[String])
 
   /** Tells the adapter about classes compiled since the session started */
   def classesUpdated(classNames: Seq[String]): Unit =
-    method("classesUpdated", classOf[Array[String]]).invoke(instance, classNames.toArray)
+    invoke(method("classesUpdated", classOf[Array[String]]), instance, classNames.toArray)
 
   /**
    * Tells the adapter that the line numbers of the TASTy files of classes are those of their
    * byte code plus `shift`
    */
   def lineShift(classNames: Seq[String], shift: Int): Unit =
-    method("lineShift", classOf[Array[String]], classOf[Int])
-      .invoke(instance, classNames.toArray, Int.box(shift))
+    invoke(
+      method("lineShift", classOf[Array[String]], classOf[Int]),
+      instance,
+      classNames.toArray,
+      Int.box(shift)
+    )
 
   def stop(): Unit =
-    method("close").invoke(instance)
+    invoke(method("close"), instance)
 }
 
 object DebugAdapter {
+
+  /**
+   * Calls a method via reflection, throwing the exceptions it throws as is, rather than
+   * wrapped in InvocationTargetException-s, whose messages say nothing
+   */
+  private def invoke(m: java.lang.reflect.Method, obj: AnyRef, args: AnyRef*): AnyRef =
+    try m.invoke(obj, args: _*)
+    catch {
+      case e: java.lang.reflect.InvocationTargetException if e.getCause != null =>
+        throw e.getCause
+    }
 
   def className = "ammonite.debugadapter.InProcessDebugAdapter"
 
@@ -146,14 +163,18 @@ object DebugAdapter {
           }
         }
       }
-    val instance = cls
-      .getMethod(
+    val instance = invoke(
+      cls.getMethod(
         "start",
         classOf[Properties],
         classOf[java.util.function.Predicate[_]],
         classOf[java.util.function.Consumer[_]]
-      )
-      .invoke(null, props, suspendable0, logger)
+      ),
+      null,
+      props,
+      suspendable0,
+      logger
+    )
     new DebugAdapter(instance.asInstanceOf[AnyRef])
   }
 }
