@@ -163,8 +163,8 @@ final class SessionDebugger(
   ): Future[ujson.Obj] = {
     val shifted = bps.map { bp =>
       val bp0 = ujson.Obj.from(bp.value)
-      for (line <- bp.value.get("line"))
-        bp0("line") = line.num.toInt + input.lineOffset
+      for (line <- Json.numField(bp, "line"))
+        bp0("line") = line.toInt + input.lineOffset
       bp0
     }
     client.request(
@@ -175,7 +175,7 @@ final class SessionDebugger(
           "path" -> s"dap-fqcn:${fullName(input.wrapperName)}"
         ),
         "breakpoints" -> ujson.Arr(shifted: _*),
-        "lines" -> ujson.Arr(shifted.flatMap(_.value.get("line")): _*)
+        "lines" -> ujson.Arr(shifted.flatMap(Json.field(_, "line")): _*)
       )
     )
   }
@@ -191,7 +191,7 @@ final class SessionDebugger(
     Future(client()).flatMap(_.request(command, args))
 
   private def onEvent(event: ujson.Obj): Unit = {
-    val eventName = event.value.get("event").map(_.str).getOrElse("")
+    val eventName = Json.strField(event, "event").getOrElse("")
     val body = event.value.get("body").collect { case o: ujson.Obj => o }
     def threadId = body.flatMap(_.value.get("threadId")).collect { case n: ujson.Num =>
       n.num.toLong
@@ -403,11 +403,9 @@ final class SessionDebugger(
     }
     setAll.map { responses =>
       responses.lastOption.map { resp =>
-        resp.value.get("body")
-          .flatMap(_.obj.get("breakpoints"))
-          .toSeq
-          .flatMap(_.arr)
-          .map(_.obj.get("verified").exists(_.bool))
+        Json.objField(resp, "body").toSeq
+          .flatMap(Json.arrField(_, "breakpoints"))
+          .map(Json.boolField(_, "verified").contains(true))
       }
     }
   }
@@ -431,9 +429,7 @@ final class SessionDebugger(
     body match {
       case None => resp
       case Some(body0) =>
-        val frames = body0.value.get("stackFrames").toSeq.flatMap(_.arr).collect {
-          case o: ujson.Obj => o
-        }
+        val frames = Json.objsField(body0, "stackFrames")
         val mapped = frames.map(frame => (frame, mapFrame(frame)))
         val lastInputFrameIdx = mapped.lastIndexWhere(_._2.nonEmpty)
         val kept =
@@ -475,7 +471,10 @@ final class SessionDebugger(
     val name = source.flatMap(_.value.get("name")).collect { case ujson.Str(s) => s }
     val path = source.flatMap(_.value.get("path")).collect { case ujson.Str(s) => s }
     val wrapperNameOpt = name
-      .orElse(path.map(p => p.substring(p.lastIndexOf(File.separatorChar) + 1)))
+      .orElse(path.map { p =>
+        // '/' is a separator on Windows too
+        p.substring(math.max(p.lastIndexOf('/'), p.lastIndexOf(File.separatorChar)) + 1)
+      })
       .filter(_.endsWith(".sc"))
       .map(_.stripSuffix(".sc"))
     wrapperNameOpt.flatMap(name => lock.synchronized(inputsByWrapper.get(name)))
@@ -484,15 +483,20 @@ final class SessionDebugger(
   private def mapFrame(frame: ujson.Obj): Option[ujson.Obj] =
     for {
       input <- frameInput(frame)
-      line <- frame.value.get("line").map(_.num.toInt)
+      line <- Json.numField(frame, "line").map(_.toInt)
       inputLine = line - input.lineOffset
       if inputLine >= 1 && inputLine <= input.userCodeLines
       if !inOuterWrapper(frame, input)
     } yield {
       val frame0 = ujson.Obj.from(frame.value)
       frame0("line") = inputLine
-      for (endLine <- frame.value.get("endLine").collect { case n: ujson.Num => n.num.toInt })
-        frame0("endLine") = endLine - input.lineOffset
+      // no end line rather than one before the line (like when the end line is unknown, 0)
+      frame0.value.remove("endLine")
+      for {
+        endLine <- Json.numField(frame, "endLine").map(_.toInt)
+        inputEndLine = endLine - input.lineOffset
+        if inputEndLine >= inputLine
+      } frame0("endLine") = inputEndLine
       frame0("source") = ujson.Obj(
         "name" -> input.sourceName,
         "path" -> input.sourcePath
@@ -561,11 +565,7 @@ final class SessionDebugger(
 
   private def stackFrames(client: DapClient, threadId: Long): Future[Seq[ujson.Obj]] =
     client.request("stackTrace", ujson.Obj("threadId" -> threadId.toDouble)).map { resp =>
-      resp.value.get("body")
-        .flatMap(_.obj.get("stackFrames"))
-        .toSeq
-        .flatMap(_.arr)
-        .collect { case o: ujson.Obj => o }
+      Json.objField(resp, "body").toSeq.flatMap(Json.objsField(_, "stackFrames"))
     }
 
   /**
@@ -729,16 +729,13 @@ final class SessionDebugger(
     Future(client()).flatMap { client0 =>
       client0.request("threads").map((client0, _))
     }.flatMap { case (client0, threadsResp) =>
-      val threads = threadsResp.value.get("body")
-        .flatMap(_.obj.get("threads"))
-        .toSeq
-        .flatMap(_.arr)
-        .map(_.obj)
-      val ids = threads.flatMap(_.get("id").map(_.num.toLong)).toSet
+      val threads = Json.objField(threadsResp, "body").toSeq
+        .flatMap(Json.objsField(_, "threads"))
+      val ids = threads.flatMap(Json.numField(_, "id").map(_.toLong)).toSet
       val threadIdOpt0 = threadIdOpt.filter(ids).orElse {
         executeThreadName.flatMap { name =>
-          threads.find(_.get("name").exists(_.str == s"Thread [$name]"))
-            .flatMap(_.get("id").map(_.num.toLong))
+          threads.find(Json.strField(_, "name").contains(s"Thread [$name]"))
+            .flatMap(Json.numField(_, "id").map(_.toLong))
         }
       }
       threadIdOpt0 match {
@@ -978,8 +975,9 @@ object SessionDebugger {
       Some(
         resp.value.get("message").collect { case ujson.Str(s) => s }
           .orElse(
-            resp.value.get("body").flatMap(_.obj.get("error")).flatMap(_.obj.get("format"))
-              .collect { case ujson.Str(s) => s }
+            Json.objField(resp, "body")
+              .flatMap(Json.objField(_, "error"))
+              .flatMap(Json.strField(_, "format"))
           )
           .getOrElse("Request failed")
       )

@@ -3,7 +3,7 @@ package ammonite.repl.debugger
 import java.io.{File, PrintStream}
 import java.util.concurrent.LinkedBlockingQueue
 
-import ammonite.debugger.{DebugAdapter, Jdwp, Logger, SessionDebugger}
+import ammonite.debugger.{DebugAdapter, Jdwp, Json, Logger, SessionDebugger}
 import ammonite.repl.api.DebuggerAPI
 import ammonite.runtime.{Frame, FrameOutputs}
 import ammonite.compiler.iface.Parser
@@ -383,9 +383,7 @@ final class ReplDebugger(
   consoleThread.start()
 
   private def threadId(event: ujson.Obj): Option[Long] =
-    event.value.get("body").flatMap(_.obj.get("threadId")).collect { case n: ujson.Num =>
-      n.num.toLong
-    }
+    Json.objField(event, "body").flatMap(Json.numField(_, "threadId")).map(_.toLong)
 
   private val history = mutable.ArrayBuffer.empty[String]
 
@@ -455,9 +453,7 @@ final class ReplDebugger(
         core.stackTrace(ujson.Obj("threadId" -> threadId.toDouble, "levels" -> 1000))
       )
       for (msg <- errorMessage(resp)) throw new Exception(msg)
-      resp.value.get("body").flatMap(_.obj.get("stackFrames")).toVector.flatMap(_.arr).collect {
-        case o: ujson.Obj => o
-      }
+      Json.objField(resp, "body").toVector.flatMap(Json.objsField(_, "stackFrames"))
     }
 
     private def frame: Option[ujson.Obj] = frames0.lift(current)
@@ -637,28 +633,28 @@ final class ReplDebugger(
       for (f <- frame; frameId <- f.value.get("id")) {
         val resp = await(core.request("scopes", ujson.Obj("frameId" -> frameId)))
         for (msg <- errorMessage(resp)) throw new Exception(msg)
-        val scopes = resp.value.get("body").flatMap(_.obj.get("scopes")).toSeq.flatMap(_.arr)
+        val scopes = Json.objField(resp, "body").toSeq.flatMap(Json.objsField(_, "scopes"))
         val vars = scopes.flatMap { scope =>
-          scope.obj.get("variablesReference").map(_.num.toLong).filter(_ > 0).toSeq.flatMap {
+          Json.numField(scope, "variablesReference").map(_.toLong).filter(_ > 0).toSeq.flatMap {
             ref =>
               val resp0 =
                 await(core.request("variables", ujson.Obj("variablesReference" -> ref.toDouble)))
-              resp0.value.get("body").flatMap(_.obj.get("variables")).toSeq.flatMap(_.arr)
+              Json.objField(resp0, "body").toSeq.flatMap(Json.objsField(_, "variables"))
           }
         }
         // the instances of the wrapper classes of commands, that say nothing interesting
         val vars0 = vars.filter { v =>
-          val name = v.obj.get("name").collect { case ujson.Str(s) => s }
-          val tpe = v.obj.get("type").collect { case ujson.Str(s) => s }.getOrElse("")
+          val name = Json.strField(v, "name")
+          val tpe = Json.strField(v, "type").getOrElse("")
           val wrapperType =
             tpe.startsWith("cmd") && tpe.drop(3).takeWhile(_ != '$').forall(_.isDigit)
           !((name.contains("this") || name.contains("MODULE$")) && wrapperType)
         }
         if (vars0.isEmpty) printInfo("No locals.")
         for (v <- vars0) {
-          val name = v.obj.get("name").collect { case ujson.Str(s) => s }.getOrElse("?")
-          val value = v.obj.get("value").collect { case ujson.Str(s) => s }.getOrElse("")
-          val tpe = v.obj.get("type").collect { case ujson.Str(s) => s }
+          val name = Json.strField(v, "name").getOrElse("?")
+          val value = Json.strField(v, "value").getOrElse("")
+          val tpe = Json.strField(v, "type")
           val value0 = SessionDebugger.displayValue(value, tpe)
           printInfo(s"$name = ${colors().literal()(value0).render}")
         }

@@ -76,6 +76,16 @@ object SessionDebuggerTests extends TestSuite {
         SessionDebugger.errorMessage(ujson.Obj("success" -> false, "message" -> "nope")) ==
           Some("nope")
       )
+      // null fields, that DAP servers may send
+      assert(
+        SessionDebugger.errorMessage(ujson.Obj("success" -> false, "body" -> ujson.Null)) ==
+          Some("Request failed")
+      )
+      assert(
+        SessionDebugger.errorMessage(
+          ujson.Obj("success" -> false, "body" -> ujson.Obj("error" -> ujson.Null))
+        ) == Some("Request failed")
+      )
     }
   }
 }
