@@ -4,7 +4,7 @@ import java.io.{BufferedInputStream, ByteArrayOutputStream, InputStream}
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 
 import scala.concurrent.{Future, Promise}
 import scala.jdk.CollectionConverters._
@@ -32,7 +32,9 @@ final class DapClient(
   private val out = socket.getOutputStream
   private val lock = new Object
 
-  @volatile private var closed = false
+  private val closed0 = new AtomicBoolean
+
+  private def closed: Boolean = closed0.get()
 
   def isClosed: Boolean = closed
 
@@ -60,8 +62,9 @@ final class DapClient(
   }
 
   private def send(msg: ujson.Value): Unit = {
-    val content = ujson.write(msg).getBytes(StandardCharsets.UTF_8)
-    log.debug(s"DAP >>> ${ujson.write(msg)}")
+    val json = ujson.write(msg)
+    val content = json.getBytes(StandardCharsets.UTF_8)
+    log.debug(s"DAP >>> $json")
     val header = s"Content-Length: ${content.length}\r\n\r\n".getBytes(StandardCharsets.US_ASCII)
     lock.synchronized {
       out.write(header)
@@ -150,9 +153,9 @@ final class DapClient(
 
   readerThread.start()
 
+  /** Closes the connection, calling `onClose` the first time */
   def close(): Unit =
-    if (!closed) {
-      closed = true
+    if (closed0.compareAndSet(false, true)) {
       try socket.close()
       catch {
         case NonFatal(e) =>

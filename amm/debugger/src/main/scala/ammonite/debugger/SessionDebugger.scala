@@ -11,6 +11,7 @@ import scala.collection.mutable
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.DurationInt
 import scala.util.Try
+import scala.util.control.NonFatal
 
 /**
  * Debugs the code of an Ammonite session (REPL, Almond kernel, …), from the JVM of the session
@@ -68,6 +69,12 @@ final class SessionDebugger(
 
   private var adapterOpt = Option.empty[(DebugAdapter, DapClient)]
   private var started = false
+
+  /** The debug adapter being started, if it is, see [[initialize]] */
+  private var starting = Option.empty[Future[DapClient]]
+
+  /** Whether [[shutdown]] was called */
+  private var isShutdown = false
 
   /** Breakpoints of inputs, by input key: DAP `SourceBreakpoint`s, with lines in the inputs */
   private val breakpoints0 = new mutable.LinkedHashMap[String, Seq[ujson.Obj]]
@@ -238,40 +245,91 @@ final class SessionDebugger(
    *
    * @param args arguments of the `initialize` request
    */
-  def initialize(args: ujson.Obj): Future[ujson.Obj] =
-    Future {
-      lock.synchronized {
-        if (adapterOpt.isEmpty) {
-          // the adapter only ever suspends all threads via pause requests, which we restrict to
-          // the thread running inputs anyway
-          val adapter = startAdapter(name => executeThreadName.contains(name))
-          for ((classNames, shift) <- lineShifts)
-            adapter.lineShift(classNames, shift)
-          val socket = new Socket(adapter.uri.getHost, adapter.uri.getPort)
-          val client = new DapClient(
-            socket,
-            onEvent,
-            () => onAdapterClosed(),
-            log
-          )
-          adapterOpt = Some((adapter, client))
-        }
-        adapterOpt.get._2
+  def initialize(args: ujson.Obj): Future[ujson.Obj] = {
+    // The debug adapter is started without holding lock, as that can take a while (it
+    // fetches the adapter and its dependencies the first time), during which the other
+    // methods (like beforeRun, called before each input runs) need lock. Concurrent calls
+    // share the same start.
+    val clientFuture = lock.synchronized {
+      adapterOpt match {
+        case Some((_, client)) if !client.isClosed => Future.successful(client)
+        case _ =>
+          starting.getOrElse {
+            val f = Future(startAdapterAndConnect())
+            starting = Some(f)
+            f
+          }
       }
-    }.flatMap { client =>
+    }
+    clientFuture.flatMap { client =>
       client.request("initialize", args)
     }
+  }
 
-  private def onAdapterClosed(): Unit = {
-    val wasStarted = lock.synchronized {
-      val wasStarted = started
-      for ((adapter, _) <- adapterOpt)
-        adapter.stop()
-      adapterOpt = None
-      started = false
-      stoppedThreads0.clear()
-      wasStarted
+  private def startAdapterAndConnect(): DapClient = {
+    val res = Try {
+      // the adapter only ever suspends all threads via pause requests, which we restrict to
+      // the thread running inputs anyway
+      val adapter = startAdapter(name => executeThreadName.contains(name))
+      val clientTry = Try {
+        val socket = new Socket(adapter.uri.getHost, adapter.uri.getPort)
+        try new DapClient(socket, onEvent, () => onAdapterClosed(adapter), log)
+        catch {
+          case NonFatal(e) =>
+            Try(socket.close())
+            throw e
+        }
+      }
+      val registered = clientTry.flatMap { client =>
+        Try {
+          lock.synchronized {
+            if (isShutdown)
+              throw new Exception("Debugger shut down")
+            // line shifts are passed while holding lock, so that we can't miss the ones
+            // beforeRun adds meanwhile
+            for ((classNames, shift) <- lineShifts)
+              adapter.lineShift(classNames, shift)
+            for ((formerAdapter, formerClient) <- adapterOpt) {
+              // a former adapter whose connection got closed
+              formerClient.close()
+              formerAdapter.stop()
+            }
+            adapterOpt = Some((adapter, client))
+            starting = None
+          }
+          client
+        }
+      }
+      for (e <- registered.failed) {
+        for (client <- clientTry)
+          client.close()
+        Try(adapter.stop())
+      }
+      registered.get
     }
+    for (_ <- res.failed)
+      lock.synchronized { starting = None }
+    res.get
+  }
+
+  /** Called when the connection to an adapter is closed, by us or by the adapter */
+  private def onAdapterClosed(adapter: DebugAdapter): Unit = {
+    val (current, wasStarted) = lock.synchronized {
+      adapterOpt match {
+        case Some((adapter0, _)) if adapter0 eq adapter =>
+          val wasStarted = started
+          adapterOpt = None
+          started = false
+          stoppedThreads0.clear()
+          clearStepState()
+          (true, wasStarted)
+        case _ =>
+          // closed by disconnect or shutdown, that stop the adapter themselves
+          (false, false)
+      }
+    }
+    if (current)
+      adapter.stop()
     if (wasStarted)
       log.debug("Connection to the debug adapter closed")
   }
@@ -558,6 +616,21 @@ final class SessionDebugger(
   /** Number of steps we sent ourselves since the last step requested by the client */
   private val autoSteps = new mutable.HashMap[Long, Int]
 
+  /** Forgets the step filtering state of a thread, or of all threads; call with lock held */
+  private def clearStepState(threadId: Option[Long] = None): Unit =
+    threadId match {
+      case Some(id) =>
+        lastStep -= id
+        stepAfter -= id
+        autoSteps -= id
+        stepOutEvent -= id
+      case None =>
+        lastStep.clear()
+        stepAfter.clear()
+        autoSteps.clear()
+        stepOutEvent.clear()
+    }
+
   /**
    * Breakpoint events whose thread we're stepping out of [[stepOutOf]] frames, to be reported
    * (rather than a step event) once it's done, with `steppedOut: true` in their body
@@ -717,15 +790,19 @@ final class SessionDebugger(
     val res = request("disconnect", args0)
     res.andThen {
       case _ =>
-        lock.synchronized {
+        val former = lock.synchronized {
           started = false
           breakpoints0.clear()
           stoppedThreads0.clear()
-          for ((adapter, client) <- adapterOpt) {
-            client.close()
-            adapter.stop()
-          }
+          clearStepState()
+          val former = adapterOpt
           adapterOpt = None
+          former
+        }
+        // not holding lock, as closing the client calls onAdapterClosed from its thread
+        for ((adapter, client) <- former) {
+          client.close()
+          adapter.stop()
         }
     }
   }
@@ -737,14 +814,21 @@ final class SessionDebugger(
    * completes futures whose callbacks still need to run there. Its threads are daemon ones,
    * that go away once idle.
    */
-  def shutdown(): Unit =
-    lock.synchronized {
-      for ((adapter, client) <- adapterOpt) {
-        client.close()
-        adapter.stop()
-      }
+  def shutdown(): Unit = {
+    val former = lock.synchronized {
+      // adapters being started get stopped once they are
+      isShutdown = true
+      started = false
+      clearStepState()
+      val former = adapterOpt
       adapterOpt = None
+      former
     }
+    for ((adapter, client) <- former) {
+      client.close()
+      adapter.stop()
+    }
+  }
 }
 
 object SessionDebugger {
