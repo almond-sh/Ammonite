@@ -126,6 +126,9 @@ object SafeVirtualMachineManager {
     // guarded by shared
     var ended = false
 
+    /** Whether the debug adapter disposed of the session itself */
+    @volatile var disposed = false
+
     /**
      * The virtual machine handed to the debug adapter for this session
      *
@@ -225,6 +228,7 @@ object SafeVirtualMachineManager {
           catch { case _: ObjectCollectedException | _: IllegalThreadStateException => }
         null
       case ("dispose", _) | ("exit", _) =>
+        session.disposed = true
         session.end()
         null
     }
@@ -241,7 +245,12 @@ object SafeVirtualMachineManager {
         case Left(()) =>
           // keep reporting the session as over
           session.queue.add(Left(()))
-          throw new VMDisconnectedException
+          // The event hub of java-debug, that reads the queue, stops quietly when interrupted,
+          // but reports VMDisconnectedException-s as errors, that nobody handles, and end up
+          // printed on the console. So when the adapter disposed of the session itself (it's
+          // disconnecting), we report the end of the session as an interruption.
+          if (session.disposed) throw new InterruptedException
+          else throw new VMDisconnectedException
         case Right(set) => set
       }
     }
