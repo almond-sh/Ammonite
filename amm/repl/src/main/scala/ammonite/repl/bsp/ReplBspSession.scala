@@ -20,19 +20,23 @@ import scala.util.control.NonFatal
  * @param outputs where the sources and byte code of each frame are written, all frames
  *                should be registered there
  * @param scalaVersion the Scala version of the session
- * @param scalacOptions the options passed to the compiler, other than class path related ones
+ * @param currentScalacOptions the options passed to the compiler, other than class path
+ *                             related ones (these can change during the session, like with
+ *                             `//> using option`)
  * @param baseClasspath the class path the root frame starts with
  */
 final class ReplBspSession(
     liveFrames: () => Seq[Frame],
     val outputs: FrameOutputs,
     val scalaVersion: String,
-    val scalacOptions: Seq[String],
+    currentScalacOptions: () => Seq[String],
     val baseClasspath: Seq[URL]
 ) {
   import ReplBspSession._
 
   def frames: Seq[Frame] = liveFrames()
+
+  def scalacOptions: Seq[String] = currentScalacOptions()
 
   def targetId(frame: Frame): BuildTargetIdentifier =
     new BuildTargetIdentifier(uri(outputs.frameDirectory(frame).toNIO))
@@ -94,7 +98,7 @@ final class ReplBspSession(
 
   def classpath(frame: Frame): Seq[String] =
     (classDirectories(frame).map(uri) ++
-      (frame.classpath ++ baseClasspath).map(_.toURI.toASCIIString)).distinct
+      (frame.classpath ++ baseClasspath).map(urlToUri)).distinct
 
   def classDirectory(frame: Frame): String =
     uri(outputs.classesDirectory(frame).toNIO)
@@ -114,16 +118,43 @@ final class ReplBspSession(
 
 object ReplBspSession {
 
-  /** URI of a file or directory, without a trailing slash */
-  def uri(path: Path): String =
-    path.toAbsolutePath.normalize.toUri.toASCIIString.stripSuffix("/")
+  /** URI of a file or directory, without a trailing slash (except for the root directory) */
+  def uri(path: Path): String = {
+    val path0 = path.toAbsolutePath.normalize
+    val uri0 = path0.toUri.toASCIIString
+    if (path0.getNameCount == 0) uri0 else uri0.stripSuffix("/")
+  }
+
+  /** URI of a class path entry */
+  private def urlToUri(url: URL): String =
+    filePath(url) match {
+      case Some(path) => uri(path)
+      case None =>
+        try url.toURI.toASCIIString
+        catch { case NonFatal(_) => url.toExternalForm }
+    }
+
+  /**
+   * The path of a `file:` URL
+   *
+   * Accepts URLs with unescaped characters (like spaces), that `URL.toURI` rejects.
+   */
+  private def filePath(url: URL): Option[Path] =
+    if (url.getProtocol != "file") None
+    else
+      try Some(Paths.get(url.toURI))
+      catch {
+        case NonFatal(_) =>
+          try Some(new File(url.getPath).toPath)
+          catch { case NonFatal(_) => None }
+      }
 
   def scalaBinaryVersion(scalaVersion: String): String =
     if (scalaVersion.startsWith("3.")) "3"
     else scalaVersion.split('.').take(2).mkString(".")
 
   private def fileName(url: URL): Option[String] =
-    if (url.getProtocol == "file") Some(url.getPath.split('/').last)
+    if (url.getProtocol == "file") url.getPath.split('/').lastOption
     else None
 
   private val scalaJarPrefixes = Seq(
@@ -140,37 +171,43 @@ object ReplBspSession {
   def scalaJars(classpath: Seq[URL]): Seq[String] =
     classpath
       .filter(url => fileName(url).exists(name => scalaJarPrefixes.exists(name.startsWith)))
-      .map(_.toURI.toASCIIString)
+      .map(urlToUri)
+      .distinct
 
   /**
    * The source JAR of a JAR, if it's either a source JAR itself, or if a source JAR with the
    * same name is found alongside it (like in the coursier cache, if it fetched it)
    */
   def sourceJar(url: URL): Option[Path] =
-    if (url.getProtocol != "file") None
-    else {
-      val path = Paths.get(url.toURI)
-      val name = path.getFileName.toString
-      if (name.endsWith("-sources.jar")) Some(path)
-      else if (name.endsWith(".jar"))
-        Some(path.resolveSibling(name.stripSuffix(".jar") + "-sources.jar"))
-          .filter(Files.isRegularFile(_))
-      else None
-    }
+    for {
+      path <- filePath(url)
+      name <- Option(path.getFileName).map(_.toString)
+      sourceJar <-
+        if (name.endsWith("-sources.jar")) Some(path)
+        else if (name.endsWith(".jar"))
+          Some(path.resolveSibling(name.stripSuffix(".jar") + "-sources.jar"))
+            .filter(Files.isRegularFile(_))
+        else None
+    } yield sourceJar
+
+  // the descriptors of Scala 2 and Scala 3 compiler plugins
+  private val pluginDescriptors = Seq("scalac-plugin.xml", "plugin.properties")
 
   private def isCompilerPlugin(path: Path): Boolean =
-    Files.isRegularFile(path) && {
-      var zf: ZipFile = null
-      try {
-        zf = new ZipFile(path.toFile)
-        // the descriptors of Scala 2 and Scala 3 compiler plugins
-        zf.getEntry("scalac-plugin.xml") != null || zf.getEntry("plugin.properties") != null
-      } catch {
-        case NonFatal(_) => false
-      } finally {
-        if (zf != null) zf.close()
+    if (Files.isDirectory(path))
+      pluginDescriptors.exists(name => Files.isRegularFile(path.resolve(name)))
+    else
+      Files.isRegularFile(path) && {
+        var zf: ZipFile = null
+        try {
+          zf = new ZipFile(path.toFile)
+          pluginDescriptors.exists(zf.getEntry(_) != null)
+        } catch {
+          case NonFatal(_) => false
+        } finally {
+          if (zf != null) zf.close()
+        }
       }
-    }
 
   /**
    * Compiler options loading the plugins among `pluginClasspath`
@@ -180,8 +217,7 @@ object ReplBspSession {
    */
   def pluginOptions(pluginClasspath: Seq[URL]): Seq[String] = {
     val paths = pluginClasspath
-      .filter(_.getProtocol == "file")
-      .map(url => Paths.get(url.toURI))
+      .flatMap(filePath)
       .distinct
     val (plugins, others) = paths.partition(isCompilerPlugin)
     plugins.map { plugin =>

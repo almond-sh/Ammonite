@@ -63,7 +63,8 @@ class ReplBuildServer(session: ReplBspSession, onExit: () => Unit) extends Build
       capabilities.setInverseSourcesProvider(true)
       capabilities.setDependencySourcesProvider(true)
       capabilities.setDependencyModulesProvider(false)
-      capabilities.setResourcesProvider(true)
+      // we have no resources
+      capabilities.setResourcesProvider(false)
       capabilities.setOutputPathsProvider(true)
       capabilities.setBuildTargetChangedProvider(true)
       capabilities.setJvmRunEnvironmentProvider(false)
@@ -126,12 +127,14 @@ class ReplBuildServer(session: ReplBspSession, onExit: () => Unit) extends Build
   ): CompletableFuture[InverseSourcesResult] =
     future {
       val pathOpt =
-        try Some(os.Path(Paths.get(new URI(params.getTextDocument.getUri))))
+        try Some(realPath(os.Path(Paths.get(new URI(params.getTextDocument.getUri)))))
         catch { case NonFatal(_) => None }
       val targets = pathOpt.toSeq.flatMap { path =>
         session.frames.filter { frame =>
           session.sources(frame).exists { source =>
-            source.path == path || source.wrapped.exists(_.path == path)
+            // comparing real paths, so that paths going through symbolic links (like /tmp on
+            // macOS), or with a different case on Windows, match too
+            realPath(source.path) == path || source.wrapped.exists(w => realPath(w.path) == path)
           }
         }
       }
@@ -173,7 +176,9 @@ class ReplBuildServer(session: ReplBspSession, onExit: () => Unit) extends Build
     future {
       val items = session.framesFor(params.getTargets).map {
         case (id, frame) =>
-          val dir = session.outputs.frameDirectory(frame)
+          // Not the frame directory, which also has its sources, that clients shouldn't
+          // exclude from watching or indexing
+          val dir = session.outputs.classesDirectory(frame)
           val path = new OutputPathItem(uri(dir) + "/", OutputPathItemKind.DIRECTORY)
           new OutputPathsItem(id, List(path).asJava)
       }
@@ -264,6 +269,10 @@ object ReplBuildServer {
 
   private def uri(path: os.Path): String =
     ReplBspSession.uri(path.toNIO)
+
+  private def realPath(path: os.Path): os.Path =
+    try os.Path(path.toNIO.toRealPath())
+    catch { case NonFatal(_) => path }
 
   // All our answers are computed quickly from in-memory data, no need to off-load them
   private def completed[T](t: => T): CompletableFuture[T] =

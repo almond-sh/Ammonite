@@ -57,7 +57,7 @@ object BspTests extends TestSuite {
         () => repl.sess0.liveFrames,
         repl.frameOutputs.get,
         repl.scalaVersion,
-        repl.interp.scalacOptions,
+        () => repl.interp.scalacOptions,
         Classpath.classpath(repl.initialClassLoader)
       )
       val socketPath = tmpDir / "bsp.sock"
@@ -125,6 +125,31 @@ object BspTests extends TestSuite {
     withSession { (repl, sessionDir, server, client) =>
       val frame0 = targetId(sessionDir, 0)
 
+      // only the classes are output paths, not the sources next to them
+      val outputPaths = server
+        .buildTargetOutputPaths(new OutputPathsParams(List(frame0).asJava))
+        .get(10L, TimeUnit.SECONDS)
+        .getItems
+        .asScala
+        .flatMap(_.getOutputPaths.asScala)
+        .map(item => path(item.getUri))
+        .toList
+      assert(outputPaths == List(sessionDir / "frame-0" / "classes"))
+
+      // options added during the session are reported
+      def scalacOptions() = server
+        .buildTargetScalacOptions(new ScalacOptionsParams(List(frame0).asJava))
+        .get(10L, TimeUnit.SECONDS)
+        .getItems
+        .asScala
+        .head
+        .getOptions
+        .asScala
+        .toList
+      assert(!scalacOptions().contains("-language:dynamics"))
+      run(repl, """interp.addScalacOptions("-language:dynamics")""")
+      assert(scalacOptions().contains("-language:dynamics"))
+
       // requests are rejected after build/shutdown
       server.buildShutdown().get(10L, TimeUnit.SECONDS)
       val res =
@@ -145,7 +170,7 @@ object BspTests extends TestSuite {
         () => repl.sess0.liveFrames,
         repl.frameOutputs.get,
         repl.scalaVersion,
-        repl.interp.scalacOptions,
+        () => repl.interp.scalacOptions,
         Classpath.classpath(repl.initialClassLoader)
       )
       // a file passed by mistake as socket path isn't removed
