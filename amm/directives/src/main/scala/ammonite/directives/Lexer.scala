@@ -91,6 +91,7 @@ object Lexer {
         col += 1
         val sb = new StringBuilder
         var closed = false
+        var hadError = false
         while (col < length && !closed)
           chars(col) match {
             case '"' =>
@@ -98,36 +99,49 @@ object Lexer {
               col += 1
             case '\\' if col + 1 < length =>
               col += 1
-              val escaped = chars(col) match {
-                case 'n' => '\n'
-                case 't' => '\t'
-                case 'r' => '\r'
-                case '\\' => '\\'
-                case '"' => '"'
-                case 'u' if col + 4 < length =>
-                  val hex = lineText.substring(col + 1, col + 5)
-                  col += 4
-                  try Integer.parseInt(hex, 16).toChar
-                  catch {
-                    case _: NumberFormatException =>
-                      buf += Token.LexError(
-                        "Invalid unicode escape: \\" + "u" + hex,
-                        pos(startCol)
-                      )
-                      ' '
+              chars(col) match {
+                case 'n' => sb += '\n'
+                case 't' => sb += '\t'
+                case 'r' => sb += '\r'
+                case 'b' => sb += '\b'
+                case 'f' => sb += '\f'
+                case '\\' => sb += '\\'
+                case '"' => sb += '"'
+                case '\'' => sb += '\''
+                case 'u' =>
+                  val hex = lineText.substring(col + 1, math.min(col + 5, length))
+                  if (hex.length == 4 && hex.forall(Character.digit(_, 16) >= 0)) {
+                    sb += Integer.parseInt(hex, 16).toChar
+                    col += 4
+                  } else {
+                    hadError = true
+                    buf += Token.LexError(
+                      "Invalid unicode escape: \\" + "u" + hex.takeWhile(_ != '"'),
+                      pos(startCol)
+                    )
                   }
-                case other => other
+                case other =>
+                  // not an escape sequence: keep the backslash, like in Windows paths
+                  sb += '\\'
+                  sb += other
               }
-              sb += escaped
               col += 1
             case other =>
               sb += other
               col += 1
           }
-        if (closed)
-          buf += Token.StringLit(sb.toString, pos(startCol))
-        else
+        if (!closed)
           buf += Token.LexError("Unterminated string literal", pos(startCol))
+        else if (!hadError)
+          buf += Token.StringLit(sb.toString, pos(startCol))
+        if (
+          closed && col < length && !isWhitespace(chars(col)) &&
+          !(chars(col) == ',' && (col + 1 >= length || isWhitespace(chars(col + 1))))
+        )
+          buf += Token.LexError(
+            "Whitespace is required between values - a value cannot immediately follow a quote.",
+            pos(col)
+          )
       } else {
         // Bare identifier / value: consume until whitespace or (comma + whitespace/end)
         val startCol = col
