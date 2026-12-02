@@ -25,13 +25,14 @@ class Frame(
     val parent: Option[Frame],
     val classloader: SpecialClassLoader,
     val pluginClassloader: SpecialClassLoader,
-    private[this] var imports0: Imports,
-    private[this] var classpath0: Seq[java.net.URL],
-    private[this] var pluginClasspath0: Seq[java.net.URL],
-    private[this] var usedEarlierDefinitions0: Seq[String],
-    private[this] var hooks0: Seq[ammonite.util.Frame.Hook]
+    // volatile, as other threads (like the ones of the BSP server) read them
+    @volatile private[this] var imports0: Imports,
+    @volatile private[this] var classpath0: Seq[java.net.URL],
+    @volatile private[this] var pluginClasspath0: Seq[java.net.URL],
+    @volatile private[this] var usedEarlierDefinitions0: Seq[String],
+    @volatile private[this] var hooks0: Seq[ammonite.util.Frame.Hook]
 ) extends ammonite.util.Frame {
-  private var frozen0 = false
+  @volatile private var frozen0 = false
   def frozen = frozen0
   def freeze(): Unit = {
     /*
@@ -41,7 +42,7 @@ class Frame(
      */
     frozen0 = true
   }
-  private[this] var version0: Int = 0
+  @volatile private[this] var version0: Int = 0
   def version = version0
   def imports = imports0
   def classpath: Seq[java.net.URL] = classpath0
@@ -55,16 +56,20 @@ class Frame(
   }
   def addClasspath(additional: Seq[java.net.URL]) = {
     if (!frozen0) {
-      version0 += 1
       val actualAdditional = additional
         .iterator
         .map(url => (url, classloader.add(url)))
         .filter(_._2)
         .map(_._1)
         .toVector
-      classpath0 = classpath0 ++ additional
-      hooks.foreach(_.addClasspath(actualAdditional))
-      changeListeners.foreach(_())
+      // only the URLs that weren't already there, so that the class path doesn't get
+      // duplicates, and nothing gets notified if nothing changed
+      if (actualAdditional.nonEmpty) {
+        version0 += 1
+        classpath0 = classpath0 ++ actualAdditional
+        hooks.foreach(_.addClasspath(actualAdditional))
+        changeListeners.foreach(_())
+      }
     }
   }
   def addPluginClasspath(additional: Seq[java.net.URL]) = {
