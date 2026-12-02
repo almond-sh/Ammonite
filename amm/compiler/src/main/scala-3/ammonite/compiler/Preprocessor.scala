@@ -305,7 +305,7 @@ class Preprocessor(
       // Try to leave out all synthetics; we don't actually have proper
       // synthetic flags right now, because we're dumb-parsing it and not putting
       // it through a full compilation
-      if (isPrivate(t) || t.name.decode.toString.contains("$")) Nil
+      if (isPrivate(t) || t.name.decode.toString.contains("$") || isWildcard(t.name)) Nil
       else if (t.mods.flags.is(Flags.Given)) {
         given Context = ctx
         val name0 =
@@ -321,6 +321,10 @@ class Preprocessor(
     )
   }
 
+  // `_` in `val _ = …` or `val (a, _) = …` doesn't define anything that could be printed
+  private def isWildcard(name: Names.Name): Boolean =
+    name.decode.toString == "_"
+
   private val PatDef = Processor { case (name, code, t: untpd.PatDef) =>
     val isLazy = t.mods.flags.is(Flags.Lazy)
     val printers =
@@ -334,7 +338,7 @@ class Preprocessor(
           .flatMap {
             case untpd.Ident(name) =>
               val decoded = name.decode.toString
-              if (decoded.contains("$")) Nil
+              if (decoded.contains("$") || isWildcard(name)) Nil
               else if (isLazy)
                 Seq(pprintSignature(Name.backtickWrap(decoded), Some(lazyValuePlaceholder)))
               else Seq(pprint(Name.backtickWrap(decoded)))
