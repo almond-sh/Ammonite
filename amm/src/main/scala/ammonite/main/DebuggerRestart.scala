@@ -33,7 +33,10 @@ object DebuggerRestart {
     val javaCommand = sys.props.getOrElse("sun.java.command", "")
     val main =
       // java -jar app.jar …: the class path is the JAR
-      if (classPath.nonEmpty && javaCommand.startsWith(classPath + " ") || javaCommand == classPath)
+      if (
+        classPath.nonEmpty &&
+        (javaCommand.startsWith(classPath + " ") || javaCommand == classPath)
+      )
         Seq("-jar", classPath)
       else
         Seq("-cp", classPath, javaCommand.takeWhile(_ != ' '))
@@ -48,7 +51,12 @@ object DebuggerRestart {
     val proc = pb.start()
     // Ctrl-C makes the terminal send SIGINT to both JVMs, only the new one should handle it.
     // Ignoring it only once the new JVM is started, as it would inherit that otherwise.
-    sun.misc.Signal.handle(new sun.misc.Signal("INT"), sun.misc.SignalHandler.SIG_IGN)
+    // (this throws if the JVM doesn't handle that signal, like with -Xrs: the new JVM should
+    // still be waited for then)
+    try sun.misc.Signal.handle(new sun.misc.Signal("INT"), sun.misc.SignalHandler.SIG_IGN)
+    catch {
+      case _: IllegalArgumentException =>
+    }
     proc.waitFor()
   }
 }
