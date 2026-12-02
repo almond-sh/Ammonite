@@ -369,6 +369,22 @@ object EvaluatorTests extends TestSuite {
         d: Int = 4
       """)
     }
+    test("wildcardVals") {
+      // Scala 2.12 defines a val named _ for `val _ = …`
+      if (!check.scala2_12)
+        check.session("""
+          @ val (a, _) = (1, 2)
+          a: Int = 1
+
+          @ val _ = 3
+
+          @ val (_, b, _) = (4, 5, 6)
+          b: Int = 5
+
+          @ a + b
+          res3: Int = 6
+        """)
+    }
     test("parsingProblems") {
       check.session("""
         @ (1 + 1)
