@@ -146,6 +146,7 @@ class Repl(
         compilerBuilder.scalaVersion,
         ammonite.Constants.version,
         () => interp.repositories(),
+        () => interp.scalacOptions,
         initialClassLoader,
         printer.outStream,
         colors,
