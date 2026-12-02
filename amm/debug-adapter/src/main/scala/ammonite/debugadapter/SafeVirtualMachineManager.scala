@@ -42,19 +42,43 @@ object SafeVirtualMachineManager {
   private final class Shared(val vm: VirtualMachine) {
 
     @volatile var alive = true
-    @volatile private var current = Option.empty[Session]
+    // guarded by this
+    private var current = Option.empty[Session]
 
-    def newSession(): Session = synchronized {
+    /** Starts a new session, ending the current one if there's one */
+    def newSession(suspendable: ThreadReference => Boolean): Session = synchronized {
       for (s <- current)
-        s.end()
-      val s = new Session(this)
+        endSession(s)
+      val s = new Session(this, suspendable)
       current = Some(s)
       s
     }
 
-    def sessionEnded(s: Session): Unit = synchronized {
-      if (current.contains(s))
-        current = None
+    /**
+     * Ends a session, if it's not over yet: removes its event requests, and resumes the
+     * threads it suspended
+     *
+     * Synchronized with the reader thread, so that it can't hand the session events once it's
+     * over, and with the start of new sessions, so that this can't remove the requests of a
+     * newer session.
+     */
+    def endSession(s: Session): Unit = synchronized {
+      if (!s.ended) {
+        // marked as ended first, so that the reader resumes the event sets it gets from now on
+        s.ended = true
+        if (current.contains(s))
+          current = None
+        s.cleanUp()
+        // resume the event sets the session got, but won't handle
+        var elem = s.queue.poll()
+        while (elem != null) {
+          for (set <- elem)
+            try set.resume()
+            catch { case NonFatal(_) => }
+          elem = s.queue.poll()
+        }
+        s.queue.add(Left(()))
+      }
     }
 
     // The only reader of the actual event queue, dispatching events to the current session
@@ -64,39 +88,64 @@ object SafeVirtualMachineManager {
         try
           while (alive) {
             val set = vm.eventQueue().remove()
-            current match {
-              case Some(s) => s.queue.add(Right(SafeEventSet(set)))
-              case None =>
-                // nobody to handle that, the requests of the former session are gone anyway
+            try
+              Shared.this.synchronized {
+                current match {
+                  case Some(s) => s.queue.add(Right(SafeEventSet(set, s.vm)))
+                  case None =>
+                    // nobody to handle that, the requests of the former session are gone anyway
+                    set.resume()
+                }
+              }
+            catch {
+              case _: VMDisconnectedException => alive = false
+              case NonFatal(_) =>
+                // don't leave the threads of that event set suspended
                 try set.resume()
                 catch { case NonFatal(_) => }
             }
           }
         catch {
-          case _: VMDisconnectedException | _: InterruptedException =>
-            alive = false
+          case NonFatal(_) | _: InterruptedException =>
+        } finally {
+          // whatever stopped us, sessions can't get events any more, so tell them
+          alive = false
+          Shared.this.synchronized {
             for (s <- current)
               s.queue.add(Left(()))
+          }
         }
     }
     reader.start()
   }
 
   /** A debug session, using the shared connection */
-  private final class Session(shared: Shared) {
+  private final class Session(shared: Shared, suspendable: ThreadReference => Boolean) {
     // Left: the session is over (the VM looks disconnected to it)
     val queue = new LinkedBlockingQueue[Either[Unit, EventSet]]
-    @volatile var ended = false
+    // guarded by shared
+    var ended = false
+
+    /**
+     * The virtual machine handed to the debug adapter for this session
+     *
+     * Also returned by the events and event sets of the session, so that the debug adapter
+     * can't get the actual one from them.
+     */
+    lazy val vm: VirtualMachine = virtualMachine(shared, this, suspendable)
 
     def end(): Unit =
-      if (!ended) {
-        ended = true
-        shared.sessionEnded(this)
-        queue.add(Left(()))
-      }
+      shared.endSession(this)
 
     /** Removes the event requests of this session, and resumes the threads it suspended */
-    def cleanUp(): Unit = {
+    def cleanUp(): Unit =
+      try cleanUp0()
+      catch {
+        // like when the VM got disconnected
+        case NonFatal(_) =>
+      }
+
+    private def cleanUp0(): Unit = {
       val vm = shared.vm
       val erm = vm.eventRequestManager()
       val requests: Seq[EventRequest] =
@@ -155,7 +204,7 @@ object SafeVirtualMachineManager {
             s
           }
         }
-        virtualMachine(shared0, shared0.newSession(), suspendable)
+        shared0.newSession(suspendable).vm
     }
 
   private def virtualMachine(
@@ -170,14 +219,13 @@ object SafeVirtualMachineManager {
       case ("eventRequestManager", _) => erm
       case ("eventQueue", _) => queue
       case ("suspend", _) =>
-        for (t <- underlying.allThreads().asScala if suspendable(t))
-          t.suspend()
+        for (t <- underlying.allThreads().asScala)
+          // threads may die meanwhile
+          try if (suspendable(t)) t.suspend()
+          catch { case _: ObjectCollectedException | _: IllegalThreadStateException => }
         null
       case ("dispose", _) | ("exit", _) =>
-        if (!session.ended) {
-          session.cleanUp()
-          session.end()
-        }
+        session.end()
         null
     }
   }
@@ -249,7 +297,7 @@ object SafeVirtualMachineManager {
    * the events of threads that just died, say). That kills the event hub thread, and the debug
    * session stops getting events. So we wrap events, catching these exceptions.
    */
-  private final class SafeEventSet(underlying: EventSet, events: Seq[Event])
+  private final class SafeEventSet(underlying: EventSet, events: Seq[Event], vm: VirtualMachine)
       extends java.util.AbstractSet[Event] with EventSet {
     def iterator(): java.util.Iterator[Event] = events.iterator.asJava
     def size(): Int = events.length
@@ -263,13 +311,15 @@ object SafeVirtualMachineManager {
       }
     }
     def resume(): Unit = underlying.resume()
-    def virtualMachine(): VirtualMachine = underlying.virtualMachine()
+    def virtualMachine(): VirtualMachine = vm
     override def toString: String = events.mkString("event set [", ", ", "]")
   }
 
   private object SafeEventSet {
-    def apply(set: EventSet): EventSet =
-      new SafeEventSet(set, set.asScala.toVector.map(safeEvent))
+
+    /** @param vm the virtual machine of the session the events are handed to */
+    def apply(set: EventSet, vm: VirtualMachine): EventSet =
+      new SafeEventSet(set, set.asScala.toVector.map(safeEvent(_, vm)), vm)
   }
 
   private def interfaces(cls: Class[_]): Seq[Class[_]] =
@@ -278,7 +328,7 @@ object SafeVirtualMachineManager {
       (cls.getInterfaces.toSeq.flatMap(i => i +: interfaces(i)) ++ interfaces(cls.getSuperclass))
         .distinct
 
-  private def safeEvent(event: Event): Event = {
+  private def safeEvent(event: Event, vm: VirtualMachine): Event = {
     val handler: InvocationHandler = new InvocationHandler {
       def invoke(self: Any, method: Method, args: Array[AnyRef]): AnyRef = {
         val args0 = if (args == null) Array.empty[AnyRef] else args
@@ -293,6 +343,7 @@ object SafeVirtualMachineManager {
             Boolean.box(args0(0).asInstanceOf[AnyRef].eq(self.asInstanceOf[AnyRef]) ||
               args0(0) == event)
           case "hashCode" if args0.isEmpty => Int.box(event.hashCode())
+          case "virtualMachine" if args0.isEmpty => vm
           case _ =>
             try method.invoke(event, args0: _*)
             catch {
