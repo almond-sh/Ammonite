@@ -46,6 +46,10 @@ final class TastyLines {
       case None => m
     }
 
+  def location(l: Location): Location =
+    if (l == null) l
+    else wrap(l).asInstanceOf[Location]
+
   /** Wraps a JDI object of a shifted class, along with the JDI objects it returns */
   private def proxy[T <: AnyRef](underlying: T, iface: Class[T], shift: Int): T =
     Proxy.newProxyInstance(
@@ -92,8 +96,9 @@ object TastyLines {
               case e: InvocationTargetException => throw e.getCause
             }
           res match {
-            // Location.lineNumber, -1 meaning no line number
-            case line: Integer if name == "lineNumber" && line.intValue >= 0 =>
+            // Location.lineNumber, -1 meaning no line number (and 0 being used for synthetic
+            // code, which has no line in the TASTy files either)
+            case line: Integer if name == "lineNumber" && line.intValue > 0 =>
               Int.box(line.intValue + shift)
             case _ =>
               wrap(res)
@@ -146,7 +151,7 @@ object TastyLines {
     override def skipOver(method: Method, filters: StepFilters): Boolean =
       underlying.skipOver(lines.method(method), filters)
     override def skipOut(upperLocation: Location, method: Method): Boolean =
-      underlying.skipOut(upperLocation, method)
+      underlying.skipOut(lines.location(upperLocation), lines.method(method))
     override def decode(method: Method): DecodedMethod =
       underlying.decode(lines.method(method))
   }
