@@ -3,6 +3,7 @@ package ammonite.repl.bsp
 import java.io.File
 import java.net.URL
 import java.nio.file.{Files, Path, Paths}
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipFile
 
 import ammonite.runtime.{Frame, FrameOutputs}
@@ -193,7 +194,23 @@ object ReplBspSession {
   // the descriptors of Scala 2 and Scala 3 compiler plugins
   private val pluginDescriptors = Seq("scalac-plugin.xml", "plugin.properties")
 
-  private def isCompilerPlugin(path: Path): Boolean =
+  /**
+   * Whether files are compiler plugins, by path and last modification time, so that we don't
+   * open all the JARs of the plugin class path each time clients ask for compiler options
+   */
+  private val compilerPluginCache = new ConcurrentHashMap[(Path, Long), java.lang.Boolean]
+
+  private def isCompilerPlugin(path: Path): Boolean = {
+    val lastModified =
+      try Files.getLastModifiedTime(path).toMillis
+      catch { case NonFatal(_) => -1L }
+    compilerPluginCache.computeIfAbsent(
+      (path, lastModified),
+      _ => java.lang.Boolean.valueOf(isCompilerPlugin0(path))
+    ).booleanValue()
+  }
+
+  private def isCompilerPlugin0(path: Path): Boolean =
     if (Files.isDirectory(path))
       pluginDescriptors.exists(name => Files.isRegularFile(path.resolve(name)))
     else

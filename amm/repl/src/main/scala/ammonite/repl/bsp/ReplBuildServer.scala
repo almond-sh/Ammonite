@@ -2,7 +2,7 @@ package ammonite.repl.bsp
 
 import java.net.URI
 import java.nio.file.Paths
-import java.util.concurrent.CompletableFuture
+import java.util.concurrent.{CompletableFuture, Executor, RejectedExecutionException}
 
 import ch.epfl.scala.bsp4j._
 import org.eclipse.lsp4j.jsonrpc.ResponseErrorException
@@ -26,8 +26,15 @@ import scala.util.control.NonFatal
  * scripts.
  *
  * @param onExit called when the client sends `build/exit`
+ * @param executor runs the computations of the answers to requests. Some of them read files
+ *                 (like JARs, to find compiler plugins), which shouldn't block the thread
+ *                 reading the messages of the client, that LSP4J calls us from.
  */
-class ReplBuildServer(session: ReplBspSession, onExit: () => Unit) extends BuildServer
+class ReplBuildServer(
+    session: ReplBspSession,
+    onExit: () => Unit,
+    executor: Executor = ReplBuildServer.callerThread
+) extends BuildServer
     with ScalaBuildServer
     with JavaBuildServer
     with ScalaScriptBuildServer {
@@ -54,7 +61,22 @@ class ReplBuildServer(session: ReplBspSession, onExit: () => Unit) extends Build
         )
       ))
     else
-      completed(t)
+      async(t)
+
+  private def async[T](t: => T): CompletableFuture[T] = {
+    val f = new CompletableFuture[T]
+    val task: Runnable = () =>
+      try f.complete(t)
+      catch {
+        case NonFatal(e) => f.completeExceptionally(e)
+      }
+    try executor.execute(task)
+    catch {
+      // like when the BSP server is closing
+      case e: RejectedExecutionException => f.completeExceptionally(e)
+    }
+    f
+  }
 
   def buildInitialize(params: InitializeBuildParams): CompletableFuture[InitializeBuildResult] =
     future {
@@ -270,11 +292,13 @@ object ReplBuildServer {
   private def uri(path: os.Path): String =
     ReplBspSession.uri(path.toNIO)
 
+  /** Runs tasks in the thread submitting them */
+  val callerThread: Executor = (r: Runnable) => r.run()
+
   private def realPath(path: os.Path): os.Path =
     try os.Path(path.toNIO.toRealPath())
     catch { case NonFatal(_) => path }
 
-  // All our answers are computed quickly from in-memory data, no need to off-load them
   private def completed[T](t: => T): CompletableFuture[T] =
     try CompletableFuture.completedFuture(t)
     catch {

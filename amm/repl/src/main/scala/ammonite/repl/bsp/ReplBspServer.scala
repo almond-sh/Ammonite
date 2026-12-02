@@ -152,7 +152,7 @@ final class ReplBspServer private (
     if (!added) conn.close()
     else
       try {
-        val server = new ReplBuildServer(session, () => conn.close())
+        val server = new ReplBuildServer(session, () => conn.close(), pool)
         val launcher = new Launcher.Builder[BuildClient]()
           .setExecutorService(pool)
           // LSP4J reads message headers byte by byte
