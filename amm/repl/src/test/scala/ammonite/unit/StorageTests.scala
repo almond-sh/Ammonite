@@ -20,6 +20,24 @@ object StorageTests extends TestSuite {
       assert(hash(Array[Byte](1, 2)) == hash(Array[Byte](1, 2)))
     }
 
+    test("dependencyRoundTrip") {
+      import Storage.depRW
+      val deps = Seq(
+        coursierapi.Dependency.of("org", "name", "1.0"),
+        coursierapi.Dependency.of("org", "name", "1.0")
+          .withPublication(new coursierapi.Publication("name", "zip", "zip", "dist")),
+        coursierapi.Dependency.of("org", "name", "1.0")
+          .withClassifier("sources")
+          .withTransitive(false)
+          .addExclusion("excluded", "module")
+      )
+      for (dep <- deps) {
+        val json = upickle.default.write(dep)
+        val readBack = upickle.default.read[coursierapi.Dependency](json)
+        assert(readBack == dep)
+      }
+    }
+
     test("compileCache") {
       val dir = os.temp.dir(prefix = "amm-storage-tests")
       try {

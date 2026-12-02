@@ -5,7 +5,7 @@ import java.nio.file.{Files, Paths, StandardCopyOption}
 import ammonite.repl.api.History
 import ammonite.util._
 import ammonite.util.Util._
-import coursierapi.{Dependency, Module}
+import coursierapi.{Dependency, Module, Publication}
 
 import scala.util.Try
 import scala.util.control.NonFatal
@@ -47,7 +47,9 @@ object Storage {
       configuration: String,
       `type`: String,
       classifier: String,
-      transitive: Boolean
+      transitive: Boolean,
+      // name, type, extension, classifier
+      publication: Option[(String, String, String, String)] = None
   ) {
     def dependency: Dependency = {
       val dep = Dependency.of(module.module, version)
@@ -55,6 +57,8 @@ object Storage {
         .withType(`type`)
         .withClassifier(classifier)
         .withTransitive(transitive)
+      for ((name, tpe, ext, classifier0) <- publication)
+        dep.withPublication(new Publication(name, tpe, ext, classifier0))
       for ((o, n) <- exclusions)
         dep.addExclusion(o, n)
       dep
@@ -78,7 +82,12 @@ object Storage {
         dependency.getConfiguration,
         dependency.getType,
         dependency.getClassifier,
-        dependency.isTransitive
+        dependency.isTransitive,
+        // like the extension of dependencies on artifacts that aren't JARs, that the
+        // dependency read back from the cache wouldn't be equal to the original one without
+        Option(dependency.getPublication).map { p =>
+          (p.getName, p.getType, p.getExtension, p.getClassifier)
+        }
       )
   }
 
