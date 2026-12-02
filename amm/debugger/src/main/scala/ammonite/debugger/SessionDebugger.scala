@@ -270,7 +270,14 @@ final class SessionDebugger(
     val res = Try {
       // the adapter only ever suspends all threads via pause requests, which we restrict to
       // the thread running inputs anyway
-      val adapter = startAdapter(name => executeThreadName.contains(name))
+      val adapter =
+        try startAdapter(name => executeThreadName.contains(name))
+        catch {
+          // like when classes of the adapter are missing: not a NonFatal exception, that
+          // would escape Try and the future of this start, which would then never complete
+          case e: LinkageError =>
+            throw new Exception(s"Error loading the debug adapter: $e", e)
+        }
       val clientTry = Try {
         val socket = new Socket(adapter.uri.getHost, adapter.uri.getPort)
         try new DapClient(socket, onEvent, () => onAdapterClosed(adapter), log)
