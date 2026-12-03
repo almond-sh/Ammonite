@@ -159,6 +159,9 @@ class Interpreter(
   val alreadyLoadedFiles = mutable.Map.empty[CodeSource, ScriptOutput.Metadata]
   // imports brought by the using directives of the scripts in alreadyLoadedFiles
   private val alreadyLoadedFilesDirectiveImports = mutable.Map.empty[CodeSource, Imports]
+  // the scripts of alreadyLoadedFiles whose exports wrapper was loaded
+  // (see Interpreter.exportsWrapperName)
+  private val loadedExportsWrappers = mutable.Set.empty[CodeSource]
 
   val beforeExitHooks = mutable.Buffer.empty[Any => Any]
 
@@ -288,6 +291,9 @@ class Interpreter(
               extraCode = "",
               hardcoded = false
             )
+            exportsWrapper <-
+              if (res.exec) Res.Success(None)
+              else loadExportsWrapper(res.codeSource, processed._1)
           } yield {
             val (metadata, directiveImports) = processed
             val updatedImports = earlierVersionsImports(res.codeSource, metadata)
@@ -297,8 +303,24 @@ class Interpreter(
             //
             // Only $exec imports merge the scope of the imported script into your enclosing
             // scope, but those are comparatively rare.
-            if (!res.exec) updatedImports ++ res.hookImports
-            else
+            if (!res.exec) {
+              val hookImports = exportsWrapper match {
+                case None => res.hookImports
+                case Some(wrapperName) =>
+                  // the script wrapper is that of its first block, use the wrapper of all
+                  // its blocks instead
+                  val firstBlockPath = res.codeSource.fullName ++ scriptCodeWrapper.wrapperPath
+                  val path = (res.codeSource.pkgName :+ wrapperName) ++
+                    scriptCodeWrapper.wrapperPath
+                  Imports(res.hookImports.value.map { data =>
+                    if (data.prefix :+ data.fromName == firstBlockPath)
+                      data.copy(fromName = path.last, prefix = path.init)
+                    else
+                      data
+                  })
+              }
+              updatedImports ++ hookImports
+            } else
               updatedImports ++
                 directiveImports ++
                 metadata.blockInfo.lastOption.fold(Imports())(_.finalImports) ++
@@ -325,6 +347,97 @@ class Interpreter(
     }
 
   /**
+   * The prefix of the definitions of a wrapper of a script
+   */
+  private def scriptWrapperPrefix(source: CodeSource, wrapperName: Name): Seq[Name] =
+    Seq(Name("_root_")) ++ source.pkgName ++ Seq(wrapperName) ++ scriptCodeWrapper.wrapperPath
+
+  /**
+   * What a script defines, by name and import type, along with the index of the block
+   * with the latest definition of each (like what the REPL would see if the blocks were
+   * run one after the other in it)
+   */
+  private def scriptDefinitions(
+      source: CodeSource,
+      metadata: ScriptOutput.Metadata
+  ): Map[(Name, ImportData.ImportType), Int] = {
+    val definitions = for {
+      (blockMetadata, idx0) <- metadata.blockInfo.zipWithIndex
+      idx = idx0 + 1
+      prefix = scriptWrapperPrefix(source, Interpreter.indexWrapperName(source.wrapperName, idx))
+      data <- blockMetadata.finalImports.value
+      if data.prefix == prefix && data.fromName == data.toName
+    } yield (data.fromName, data.importType) -> idx
+    // later blocks take precedence
+    definitions.toMap
+  }
+
+  /**
+   * Loads the wrapper exposing all the blocks of a script, if it has several of them
+   *
+   * The wrapper of a script is that of its first block. Users of a script made of
+   * several blocks (separated by `@` lines) use another wrapper, that exposes what all the
+   * blocks define, with the definitions of later blocks taking precedence.
+   *
+   * @return the name of the exports wrapper, if the script has several blocks
+   */
+  private def loadExportsWrapper(
+      source: CodeSource,
+      metadata: ScriptOutput.Metadata
+  ): Res[Option[Name]] =
+    if (metadata.blockInfo.length <= 1) Res.Success(None)
+    else {
+      val wrapperName = Interpreter.exportsWrapperName(source.wrapperName)
+      if (loadedExportsWrappers.contains(source)) Res.Success(Some(wrapperName))
+      else {
+        // Export clauses select both the term and the type with a given name. Things are
+        // exported from the latest block defining either.
+        val latestBlocks = scriptDefinitions(source, metadata)
+          .toVector
+          // default arguments come with the methods they belong to
+          .filter(!_._1._1.raw.contains("$default$"))
+          .groupBy(_._1._1)
+          .map { case (name, values) => name -> values.map(_._2).max }
+        val stmts = latestBlocks
+          .toVector
+          .groupBy(_._2)
+          .toVector
+          .sortBy(_._1)
+          .map {
+            case (idx, names) =>
+              val prefix = Util.encodeScalaSourcePath(
+                scriptWrapperPrefix(source, Interpreter.indexWrapperName(source.wrapperName, idx))
+              )
+              val selectors = names.map(_._1).sortBy(_.raw).map(_.backticked).mkString(", ")
+              // see ammonite.compiler.ScriptExports for Scala 2
+              (if (isScala2) "import " else "export ") + s"$prefix.{$selectors}"
+          }
+        val allStmts =
+          if (isScala2) stmts :+ s"private[this] val ${CodeWrapper.exportsMarker} = ()"
+          else stmts
+        for {
+          processed <- compilerManager.preprocess(source.fileName).transform(
+            allStmts.map(_ + newLine),
+            "",
+            "",
+            source,
+            wrapperName,
+            Imports(),
+            _ => "_root_.scala.Iterator[String]()",
+            extraCode = "",
+            skipEmpty = false,
+            markScript = false,
+            codeWrapper = scriptCodeWrapper
+          )
+          _ <- processSingleBlock(processed, source, wrapperName)
+        } yield {
+          loadedExportsWrappers += source
+          Some(wrapperName)
+        }
+      }
+    }
+
+  /**
    * The current imports of things defined by earlier versions of a script, updated to point
    * at the same things in its latest version
    *
@@ -341,33 +454,45 @@ class Interpreter(
       codeSource: CodeSource,
       metadata: ScriptOutput.Metadata
   ): Imports = {
-    def blockPrefixes(source: CodeSource, blockCount: Int): Seq[Seq[Name]] =
-      (1 to blockCount).map { idx =>
-        (source.pkgName :+ Interpreter.indexWrapperName(source.wrapperName, idx)) ++
-          scriptCodeWrapper.wrapperPath
+    // the prefixes of the definitions of the wrappers of a script
+    def prefixes(source: CodeSource, blockCount: Int): Seq[Seq[Name]] = {
+      val blockPrefixes = (1 to blockCount).map { idx =>
+        scriptWrapperPrefix(source, Interpreter.indexWrapperName(source.wrapperName, idx))
       }
-    def stripRoot(prefix: Seq[Name]): Seq[Name] =
-      if (prefix.headOption.contains(Name("_root_"))) prefix.tail else prefix
+      val exportsPrefix =
+        if (blockCount > 1)
+          Seq(scriptWrapperPrefix(source, Interpreter.exportsWrapperName(source.wrapperName)))
+        else
+          Nil
+      blockPrefixes ++ exportsPrefix
+    }
+    def withRoot(prefix: Seq[Name]): Seq[Name] =
+      if (prefix.headOption.contains(Name("_root_"))) prefix else Name("_root_") +: prefix
 
     val earlierPrefixes = codeSource.path.toSeq.flatMap { path =>
       alreadyLoadedFiles.toSeq.collect {
         case (source, earlierMetadata) if source.path.contains(path) && source != codeSource =>
-          blockPrefixes(source, earlierMetadata.blockInfo.length)
+          prefixes(source, earlierMetadata.blockInfo.length)
       }.flatten
     }.toSet
 
     if (earlierPrefixes.isEmpty) Imports()
     else {
-      val newPrefixes = blockPrefixes(codeSource, metadata.blockInfo.length).toSet
-      // what the new version of the script defines, by name and import type
-      val newDefinitions = metadata.blockInfo.lastOption.toSeq
-        .flatMap(_.finalImports.value)
-        .filter(data => newPrefixes.contains(stripRoot(data.prefix)))
-        .map(data => (data.fromName, data.importType) -> data.prefix)
-        .toMap
+      // where things are imported from in the new version of the script, by name and
+      // import type
+      val newDefinitions = {
+        val blockCount = metadata.blockInfo.length
+        scriptDefinitions(codeSource, metadata).map {
+          case (key, idx) =>
+            val wrapperName =
+              if (blockCount > 1) Interpreter.exportsWrapperName(codeSource.wrapperName)
+              else Interpreter.indexWrapperName(codeSource.wrapperName, idx)
+            key -> scriptWrapperPrefix(codeSource, wrapperName)
+        }
+      }
       Imports(
         frameImports.value.flatMap { data =>
-          if (earlierPrefixes.contains(stripRoot(data.prefix)))
+          if (earlierPrefixes.contains(withRoot(data.prefix)))
             newDefinitions.get((data.fromName, data.importType))
               .map(newPrefix => data.copy(prefix = newPrefix))
           else
@@ -1253,6 +1378,13 @@ object Interpreter {
   def indexWrapperName(wrapperName: Name, wrapperIndex: Int): Name = {
     Name(wrapperName.raw + (if (wrapperIndex == 1) "" else "_" + wrapperIndex))
   }
+
+  /**
+   * Name of the wrapper exposing what all the blocks of a script define, for scripts made of
+   * several blocks (see `Interpreter.loadExportsWrapper`)
+   */
+  def exportsWrapperName(wrapperName: Name): Name =
+    Name(wrapperName.raw + "$all")
 
   def initPrinters(
       colors0: Colors,

@@ -79,9 +79,34 @@ object DirectiveTests extends TestSuite {
         }
       }
 
+      // The script name gives access to what all the blocks define
+      test("blocks") - check.session(s"""
+        @ //> using script $hooksDir/Blocks.sc
+
+        @ Blocks.first + Blocks.second + Blocks.third
+        res0: Int = 6
+
+        @ val redefined: Int = Blocks.redefined
+        redefined: Int = 2
+
+        @ Blocks.twice() + Blocks.twice(3)
+        res2: Int = 10
+
+        @ Blocks.Nested.nestedValue
+        res3: Int = 3
+
+        @ import Blocks._
+
+        @ List(Point(2, 1), Point(1, 2)).sorted.map(_.x)
+        res5: List[Int] = List(1, 2)
+
+        @ (Point(3, 4): Blocks.Point).y
+        res6: Int = 4
+      """)
+
       // Like interpreter users that load scripts again once they changed do (Almond does),
       // giving their wrapper a new name from the second time on
-      test("reloaded") {
+      def reloaded(blocks: Boolean): Unit = {
         val dir = os.temp.dir(prefix = "amm-directive-tests")
         val script = dir / "Reloaded.sc"
         def reloadingHook(): DirectiveHook = new DirectiveHook {
@@ -123,6 +148,10 @@ object DirectiveTests extends TestSuite {
               DirectiveHook.defaults + ("script" -> reloadingHook())
           }
         }
+        // with blocks, the definitions of the last block take precedence
+        def content(code: String): String =
+          if (blocks) "val reloadedValue = -1\n@\n" + code
+          else code
         for (repl <- repls) {
           def runCheck(code: String): String = {
             val (_, out, res, warning, error, info) = run(repl, code)
@@ -130,14 +159,14 @@ object DirectiveTests extends TestSuite {
             out + res
           }
 
-          os.write.over(script, "val reloadedValue = 1\nval removedValue = 3\n")
+          os.write.over(script, content("val reloadedValue = 1\nval removedValue = 3\n"))
           runCheck(s"//> using script $script")
           runCheck("import Reloaded._")
           val first = runCheck("reloadedValue")
           assert(first.contains("= 1"))
 
           // reloaded on its own: things imported from the earlier version come from the new one
-          os.write.over(script, "val reloadedValue = 2\n")
+          os.write.over(script, content("val reloadedValue = 2\n"))
           runCheck(s"//> using script $script")
           val second = runCheck("reloadedValue")
           assert(second.contains("= 2"))
@@ -146,7 +175,7 @@ object DirectiveTests extends TestSuite {
           assert(removed.contains("= 3"))
 
           // reloaded and imported again in the same command
-          os.write.over(script, "val reloadedValue = 4\n")
+          os.write.over(script, content("val reloadedValue = 4\n"))
           val third = runCheck(
             s"""//> using script $script
                |import Reloaded._
@@ -157,6 +186,8 @@ object DirectiveTests extends TestSuite {
           assert(fourth.contains("= 8"))
         }
       }
+      test("reloaded") - reloaded(blocks = false)
+      test("reloadedBlocks") - reloaded(blocks = true)
 
       test("notFound") - check.session(s"""
         @ //> using script $hooksDir/DoesNotExist.sc
