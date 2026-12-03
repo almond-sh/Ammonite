@@ -1,8 +1,12 @@
 package ammonite.session
 
 import ammonite.{DualTestRepl, TestRepl}
-import ammonite.runtime.DirectiveHook
-import ammonite.util.Res
+import ammonite.compiler.{CodeClassWrapper, DefaultCodeWrapper}
+import ammonite.compiler.iface.CodeWrapper
+import ammonite.directives.UsingDirective
+import ammonite.runtime.{DirectiveHook, ImportHook, ScriptReader}
+import ammonite.util.{Imports, Name, Res}
+import ammonite.util.Util.CodeSource
 import utest._
 
 object DirectiveTests extends TestSuite {
@@ -61,6 +65,129 @@ object DirectiveTests extends TestSuite {
           assert((out + res).contains("31338"))
         }
       }
+
+      // With the class wrapper, the values referencing earlier wrappers are named after them,
+      // like the script wrapper here, also brought in scope under that name
+      test("importedDefinitions") {
+        for (repl <- check.repls) {
+          for (code <- Seq(s"//> using script $hooksDir/Basic.sc", "import Basic._")) {
+            run(repl, code)
+          }
+          val (_, _, res, warning, _, _) = run(repl, "Basic.basicValue + basicValue")
+          assert(!warning.contains("permanently hidden"))
+          assert(res.contains("62674"))
+        }
+      }
+
+      // The script name gives access to what all the blocks define
+      test("blocks") - check.session(s"""
+        @ //> using script $hooksDir/Blocks.sc
+
+        @ Blocks.first + Blocks.second + Blocks.third
+        res0: Int = 6
+
+        @ val redefined: Int = Blocks.redefined
+        redefined: Int = 2
+
+        @ Blocks.twice() + Blocks.twice(3)
+        res2: Int = 10
+
+        @ Blocks.Nested.nestedValue
+        res3: Int = 3
+
+        @ import Blocks._
+
+        @ List(Point(2, 1), Point(1, 2)).sorted.map(_.x)
+        res5: List[Int] = List(1, 2)
+
+        @ (Point(3, 4): Blocks.Point).y
+        res6: Int = 4
+      """)
+
+      // Like interpreter users that load scripts again once they changed do (Almond does),
+      // giving their wrapper a new name from the second time on
+      def reloaded(blocks: Boolean): Unit = {
+        val dir = os.temp.dir(prefix = "amm-directive-tests")
+        val script = dir / "Reloaded.sc"
+        def reloadingHook(): DirectiveHook = new DirectiveHook {
+          var loads = 0
+          def handle(
+              source: CodeSource,
+              directive: UsingDirective,
+              interp: ImportHook.InterpreterInterface,
+              wrapperPath: Seq[Name]
+          ) =
+            DirectiveHook.Scripts.handle(source, directive, interp, wrapperPath).map(_.map {
+              case res: ImportHook.Result.Source if { loads += 1; loads == 1 } => res
+              case res: ImportHook.Result.Source =>
+                val version = loads - 1
+                val wrapperName = res.codeSource.wrapperName
+                val newWrapperName = Name(s"${wrapperName.raw}$$v$version")
+                val wrapperIdx =
+                  res.codeSource.pkgRoot.length + res.codeSource.flexiblePkgName.length
+                res.copy(
+                  codeSource = res.codeSource.copy(wrapperName = newWrapperName),
+                  // the wrapper is in the prefix of the import with the class wrapper
+                  // (`import ammonite.$sess.Reloaded.{instance => Reloaded}`), it is the
+                  // imported name with the object one (`import ammonite.$sess.Reloaded`)
+                  hookImports = Imports(res.hookImports.value.map { data =>
+                    if (data.prefix.lift(wrapperIdx).contains(wrapperName))
+                      data.copy(prefix = data.prefix.updated(wrapperIdx, newWrapperName))
+                    else if (data.prefix.length == wrapperIdx && data.fromName == wrapperName)
+                      data.copy(fromName = newWrapperName)
+                    else data
+                  })
+                )
+              case other => other
+            })
+        }
+        val repls = Seq[CodeWrapper](DefaultCodeWrapper, CodeClassWrapper).map { wrapper =>
+          new TestRepl {
+            override def codeWrapper = wrapper
+            override lazy val directiveHooks =
+              DirectiveHook.defaults + ("script" -> reloadingHook())
+          }
+        }
+        // with blocks, the definitions of the last block take precedence
+        def content(code: String): String =
+          if (blocks) "val reloadedValue = -1\n@\n" + code
+          else code
+        for (repl <- repls) {
+          def runCheck(code: String): String = {
+            val (_, out, res, warning, error, info) = run(repl, code)
+            assert(!(out + res + warning + error + info).contains("permanently hidden"))
+            out + res
+          }
+
+          os.write.over(script, content("val reloadedValue = 1\nval removedValue = 3\n"))
+          runCheck(s"//> using script $script")
+          runCheck("import Reloaded._")
+          val first = runCheck("reloadedValue")
+          assert(first.contains("= 1"))
+
+          // reloaded on its own: things imported from the earlier version come from the new one
+          os.write.over(script, content("val reloadedValue = 2\n"))
+          runCheck(s"//> using script $script")
+          val second = runCheck("reloadedValue")
+          assert(second.contains("= 2"))
+          // not in the new version any more, still around
+          val removed = runCheck("removedValue")
+          assert(removed.contains("= 3"))
+
+          // reloaded and imported again in the same command
+          os.write.over(script, content("val reloadedValue = 4\n"))
+          val third = runCheck(
+            s"""//> using script $script
+               |import Reloaded._
+               |reloadedValue""".stripMargin
+          )
+          assert(third.contains("= 4"))
+          val fourth = runCheck("Reloaded.reloadedValue + reloadedValue")
+          assert(fourth.contains("= 8"))
+        }
+      }
+      test("reloaded") - reloaded(blocks = false)
+      test("reloadedBlocks") - reloaded(blocks = true)
 
       test("notFound") - check.session(s"""
         @ //> using script $hooksDir/DoesNotExist.sc
@@ -223,6 +350,53 @@ object DirectiveTests extends TestSuite {
       // prefixes aren't offered as keys
       val keys = repl.interp.completeUsingDirective("//> using fo", 12).map(_._2)
       assert(keys == Some(Seq("foo.exact")))
+    }
+
+    test("scriptReaders") {
+      // reads .scx files, whose lines starting with '#' are comments
+      val reader: ScriptReader = new ScriptReader {
+        def read(path: os.Path) =
+          ScriptReader.Plain.read(path).map { code =>
+            code.linesIterator.map(l => if (l.startsWith("#")) "" else l).mkString("\n")
+          }
+      }
+      val dir = s"$hooksDir/readers"
+      def repl() = new TestRepl {
+        override def scriptReaders = ScriptReader.defaults :+ (".scx" -> reader)
+      }
+
+      test("directive") - repl().session(s"""
+        @ //> using script $dir/Commented.scx
+
+        @ Commented.otherCommentedValue
+        res0: Int = 42
+      """)
+
+      test("directiveNoExtension") - repl().session(s"""
+        @ //> using script $dir/Commented
+
+        @ Commented.otherCommentedValue
+        res0: Int = 42
+      """)
+
+      test("fileImport") - repl().session(s"""
+        @ import $$file.amm.src.test.resources.importHooks.readers.Commented
+
+        @ Commented.otherCommentedValue
+        res1: Int = 42
+      """)
+
+      // without a reader for them, .scx files aren't scripts
+      test("unknownExtension") - check.session(s"""
+        @ //> using script $dir/Commented.scx
+        error: (console):1:11: Script not found
+      """)
+
+      test("complete") {
+        val code = s"//> using script $dir/Com"
+        val res = repl().interp.completeUsingDirective(code, code.length)
+        assert(res == Some((code.length - "Com".length, Seq("Commented.scx"))))
+      }
     }
 
     test("malformedScriptPaths") {

@@ -42,6 +42,14 @@ abstract class CodeWrapper {
 }
 
 object CodeWrapper {
+
+  /**
+   * Name of a value marking wrappers whose imports should be turned into forwarders by
+   * the Scala 2 compiler, Scala 2 not having export clauses (see
+   * `ammonite.compiler.ScriptExports`)
+   */
+  val exportsMarker = "__amm_exports"
+
   def packageDirectives(pkgName: Seq[Name]): String = {
 
     val packageDirectives0 = normalizeNewlines(s"""package ${pkgName.head.encoded}

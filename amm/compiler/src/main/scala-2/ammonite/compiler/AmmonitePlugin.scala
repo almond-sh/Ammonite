@@ -60,6 +60,8 @@ class AmmonitePlugin(
           def name = phaseName
           def apply(unit: g.CompilationUnit): Unit = {
             val things = global.currentRun.units.map(_.source.path).toList
+            // before looking for the definitions of the unit, that it adds
+            ScriptExports(g)(unit)
             AmmonitePlugin(g)(
               unit,
               output,

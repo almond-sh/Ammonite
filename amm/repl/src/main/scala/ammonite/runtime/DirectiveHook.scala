@@ -187,9 +187,10 @@ object DirectiveHook {
    * Scripts, like `//> using script path/to/script.sc`, loaded like `import $file` does
    *
    * Paths are relative to the directory of the script holding the directive (or to the
-   * working directory, for REPL commands). The `.sc` extension can be omitted. The wrapper
-   * object of each script is brought in scope, under the name of the script file (`script`
-   * for `script.sc`).
+   * working directory, for REPL commands). Besides `.sc` files, scripts can be any file with
+   * a script reader (see [[ImportHook.InterpreterInterface.scriptReaders]]). Their extension
+   * can be omitted. The wrapper object of each script is brought in scope, under the name of
+   * the script file without its extension (`script` for `script.sc`).
    */
   object Scripts extends DirectiveHook {
     def handle(
@@ -202,18 +203,22 @@ object DirectiveHook {
         case None => Left("Cannot load scripts from code without source")
         case Some(currentScriptPath) =>
           values(directive).flatMap { inputs =>
+            val extensions = ImportHook.scriptExtensions(interp)
             val maybeFiles = inputs.map { input =>
               val lastSegment = input.split("[/\\\\]", -1).last
               if (lastSegment.isEmpty || lastSegment == "." || lastSegment == "..")
                 Left(s"Malformed script path '$input': expected a path to a script")
-              else if (lastSegment == ".sc")
+              else if (extensions.contains(lastSegment))
                 Left(s"Malformed script path '$input': empty script name")
               else
                 try {
                   val path = os.Path(input, currentScriptPath / os.up)
                   Right(
-                    if (path.last.endsWith(".sc")) path
-                    else path / os.up / (path.last + ".sc")
+                    if (ScriptReader.find(interp.scriptReaders, path).nonEmpty) path
+                    else {
+                      val candidates = extensions.map(ext => path / os.up / (path.last + ext))
+                      candidates.find(os.isFile(_)).getOrElse(candidates.head)
+                    }
                   )
                 } catch {
                   case NonFatal(e) => Left(s"Malformed script path '$input': ${e.getMessage}")
@@ -231,19 +236,26 @@ object DirectiveHook {
                       missing.mkString(", ")
                   )
                 else
-                  try Right(
-                      files.map { file =>
+                  try {
+                    val results = files.map { file =>
+                      val name = ScriptReader.find(interp.scriptReaders, file)
+                        .fold(file.last)(ext => file.last.stripSuffix(ext._1))
+                      ImportHook.readScript(interp, file).map { code =>
                         ImportHook.SourceHook.result(
                           source,
                           currentScriptPath,
                           file,
-                          file.last.stripSuffix(".sc"),
+                          name,
                           exec = false,
-                          wrapperPath
+                          wrapperPath,
+                          code
                         )
                       }
-                    )
-                  catch {
+                    }
+                    results.collectFirst { case Left(err) => err }.toLeft(results.collect {
+                      case Right(res) => res
+                    })
+                  } catch {
                     // like scripts on another drive than the current one on Windows
                     case NonFatal(e) => Left(s"Cannot load scripts: ${e.getMessage}")
                   }
@@ -275,7 +287,7 @@ object DirectiveHook {
           .filter(p => !p.last.startsWith(".") || namePrefix.startsWith("."))
           .flatMap { p =>
             if (os.isDir(p)) Seq(p.last + "/")
-            else if (p.last.endsWith(".sc")) Seq(p.last)
+            else if (ScriptReader.find(interp.scriptReaders, p).nonEmpty) Seq(p.last)
             else Nil
           }
           .sorted

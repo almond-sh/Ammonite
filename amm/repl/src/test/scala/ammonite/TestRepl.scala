@@ -39,6 +39,8 @@ class TestRepl(
   def warnings = true
   def directiveHooks: Map[String, ammonite.runtime.DirectiveHook] =
     ammonite.runtime.DirectiveHook.defaults
+  def scriptReaders: Seq[(String, ammonite.runtime.ScriptReader)] =
+    ammonite.runtime.ScriptReader.defaults
 
   val tempDir = os.Path(
     java.nio.file.Files.createTempDirectory("ammonite-tester")
@@ -91,6 +93,7 @@ class TestRepl(
     alreadyLoadedDependencies = Defaults.alreadyLoadedDependencies("amm-test-dependencies.txt"),
     importHooks = ImportHook.defaults,
     directiveHooks = directiveHooks,
+    scriptReaders = scriptReaders,
     classPathWhitelist = ammonite.repl.Repl.getClassPathWhitelist(thin = true),
     wrapperNamePrefix = wrapperNamePrefix.getOrElse(Interpreter.Parameters().wrapperNamePrefix),
     warnings = warnings,
