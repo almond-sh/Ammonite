@@ -513,7 +513,7 @@ object Deps {
   val ujson = mvn"com.lihaoyi::ujson:4.4.3"
   val upickle = mvn"com.lihaoyi::upickle:4.4.3"
 
-  val utest = mvn"com.lihaoyi::utest:0.9.1"
+  val utest = mvn"com.lihaoyi::utest:0.9.5"
 }
 
 /** [[params]], with the Scala artifacts on the class path forced to `scalaVersion`. */
