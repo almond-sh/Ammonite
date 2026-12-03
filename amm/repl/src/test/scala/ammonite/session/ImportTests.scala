@@ -588,7 +588,7 @@ object ImportTests extends TestSuite {
           n: Int = 2
 
           @ Success(Try(n))
-          res3: Success[Try[Int]] = Success(value = Success(value = 2))
+          res3: Success[Try[Int]] = Success(Success(2))
         """)
       }
       test("sourceVersion") {

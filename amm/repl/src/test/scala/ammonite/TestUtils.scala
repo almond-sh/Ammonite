@@ -74,16 +74,20 @@ object TestUtils {
     interp
   }
 
+  /**
+   * How pprint renders a case class: `Print.Foo(a = 1, b = 2)` gives `Foo(a = 1, b = 2)`,
+   * or `Foo(1, 2)` where it doesn't print field names - in Scala 2.12, and in Scala 3 for
+   * case classes with a single field.
+   */
   object Print extends Dynamic {
     def applyDynamicNamed(className: String)(args: (String, Any)*): String = {
-      var indent = ""
-      val fields = args.flatMap {
-        case ("indent", value: String) => indent = value; Nil
+      val indent = args.collectFirst { case ("indent", value: String) => value }.getOrElse("")
+      val fieldArgs = args.filter(_._1 != "indent")
+      val withNames = !scala2_12 && (scala2 || fieldArgs.length > 1)
+      val fields = fieldArgs.map {
         case (name, value) =>
-          val repr =
-            if (scala2_12) s"$value"
-            else s"$name = $value"
-          Seq(repr)
+          if (withNames) s"$name = $value"
+          else s"$value"
       }
       if (indent.isEmpty())
         s"$className(${fields.mkString(", ")})"

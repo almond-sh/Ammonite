@@ -163,7 +163,7 @@ object EvaluatorTests extends TestSuite {
         defined object Outer
 
         @ Outer.In(2)
-        res14: Outer.In = In(i = 2)
+        res14: Outer.In = In(2)
 
         @ Outer.Deep.D()
         res15: Outer.Deep.D = D()
