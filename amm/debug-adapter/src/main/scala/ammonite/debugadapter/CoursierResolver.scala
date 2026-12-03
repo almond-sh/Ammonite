@@ -25,9 +25,8 @@ final class CoursierResolver(repositories: Seq[String], logger: Logger)
         logger.info(s"Fetching ${deps.mkString(", ")}")
         val fetch = coursierapi.Fetch.create()
           .withDependencies(deps: _*)
-        val fetch0 =
-          if (repos.isEmpty) fetch
-          else fetch.withRepositories(repos: _*)
+        // added to the default repositories, rather than replacing them
+        val fetch0 = fetch.addRepositories(repos: _*)
         fetch0.fetch().asScala.toVector.map(_.toPath)
       }
     )

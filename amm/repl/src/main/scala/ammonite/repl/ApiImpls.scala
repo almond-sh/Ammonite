@@ -9,11 +9,13 @@ import java.awt.datatransfer.{DataFlavor, StringSelection}
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 
+import scala.collection.concurrent.TrieMap
 import scala.collection.mutable
 
 class SessionApiImpl(frames0: => StableRef[List[Frame]]) extends Session {
   def frames: List[Frame] = frames0()
-  val namedFrames = mutable.Map.empty[String, List[Frame]]
+  // concurrent, as other threads (like the ones of the BSP server) read it via liveFrames
+  val namedFrames: mutable.Map[String, List[Frame]] = TrieMap.empty[String, List[Frame]]
 
   /**
    * The frames still reachable from this session: the current frame, the ones saved

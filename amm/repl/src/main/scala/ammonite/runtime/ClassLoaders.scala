@@ -25,13 +25,14 @@ class Frame(
     val parent: Option[Frame],
     val classloader: SpecialClassLoader,
     val pluginClassloader: SpecialClassLoader,
-    private[this] var imports0: Imports,
-    private[this] var classpath0: Seq[java.net.URL],
-    private[this] var pluginClasspath0: Seq[java.net.URL],
-    private[this] var usedEarlierDefinitions0: Seq[String],
-    private[this] var hooks0: Seq[ammonite.util.Frame.Hook]
+    // volatile, as other threads (like the ones of the BSP server) read them
+    @volatile private[this] var imports0: Imports,
+    @volatile private[this] var classpath0: Seq[java.net.URL],
+    @volatile private[this] var pluginClasspath0: Seq[java.net.URL],
+    @volatile private[this] var usedEarlierDefinitions0: Seq[String],
+    @volatile private[this] var hooks0: Seq[ammonite.util.Frame.Hook]
 ) extends ammonite.util.Frame {
-  private var frozen0 = false
+  @volatile private var frozen0 = false
   def frozen = frozen0
   def freeze(): Unit = {
     /*
@@ -41,10 +42,11 @@ class Frame(
      */
     frozen0 = true
   }
-  private[this] var version0: Int = 0
+  @volatile private[this] var version0: Int = 0
   def version = version0
   def imports = imports0
   def classpath: Seq[java.net.URL] = classpath0
+
   /** Compiler plugin JARs added to this frame or its parents */
   def pluginClasspath: Seq[java.net.URL] = pluginClasspath0
   def usedEarlierDefinitions = usedEarlierDefinitions0
@@ -54,16 +56,20 @@ class Frame(
   }
   def addClasspath(additional: Seq[java.net.URL]) = {
     if (!frozen0) {
-      version0 += 1
       val actualAdditional = additional
         .iterator
         .map(url => (url, classloader.add(url)))
         .filter(_._2)
         .map(_._1)
         .toVector
-      classpath0 = classpath0 ++ additional
-      hooks.foreach(_.addClasspath(actualAdditional))
-      changeListeners.foreach(_())
+      // only the URLs that weren't already there, so that the class path doesn't get
+      // duplicates, and nothing gets notified if nothing changed
+      if (actualAdditional.nonEmpty) {
+        version0 += 1
+        classpath0 = classpath0 ++ actualAdditional
+        hooks.foreach(_.addClasspath(actualAdditional))
+        changeListeners.foreach(_())
+      }
     }
   }
   def addPluginClasspath(additional: Seq[java.net.URL]) = {
@@ -242,8 +248,11 @@ class SpecialClassLoader(
    */
   val newFileDict = mutable.Map.empty[String, Array[Byte]]
   def addClassFile(name: String, bytes: Array[Byte]) = {
-    val tuple = Left(name) -> bytes.sum.hashCode().toLong
-    classpathSignature0 = classpathSignature0 ++ Seq(tuple)
+    // the 64 first bits of an MD5 hash of the byte code (not bytes.sum, a Byte with only 256
+    // possible values, that let byte code changes go unnoticed in cache keys)
+    val hash = ByteBuffer.wrap(Util.md5Hash(Iterator(bytes))).getLong
+    val tuple = Left(name) -> hash
+    classpathSignature0 = classpathSignature0 :+ tuple
     newFileDict(name) = bytes
   }
   def findClassPublic(name: String) = findClass(name)
@@ -286,7 +295,7 @@ class SpecialClassLoader(
   def add(url: URL): Boolean =
     if (hasUrl(url)) false
     else {
-      classpathSignature0 = classpathSignature0 ++ Seq(jarSignature(url))
+      classpathSignature0 = classpathSignature0 :+ jarSignature(url)
       this.addURL(url)
       true
     }
@@ -304,7 +313,8 @@ class SpecialClassLoader(
     Right(url) -> lastModified
   }
 
-  private var classpathSignature0 = parentSignature
+  private var classpathSignature0: Vector[(Either[String, java.net.URL], Long)] =
+    parentSignature.toVector
   def classpathSignature: Seq[(Either[String, java.net.URL], Long)] = classpathSignature0
   def classpathHash(wd: Option[java.nio.file.Path]) = {
     Util.md5Hash(

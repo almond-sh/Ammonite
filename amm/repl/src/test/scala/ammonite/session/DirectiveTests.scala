@@ -80,6 +80,29 @@ object DirectiveTests extends TestSuite {
         @ DirectiveIndirect.directiveIndirectVal
         res0: Int = 32675
       """)
+
+      test("fromExec") - check.session(s"""
+        @ import $$exec.amm.src.test.resources.importHooks.DirectiveScript
+
+        @ directiveScriptVal
+        res1: Int = 32674
+
+        @ Basic.basicValue
+        res2: Int = 31337
+      """)
+
+      test("fromPredef") {
+        val repl = new TestRepl {
+          override def predef = (
+            s"//> using script ${os.pwd / os.RelPath(hooksDir)}/Basic.sc\n",
+            Some(os.pwd / "predef.sc")
+          )
+        }
+        repl.session("""
+          @ Basic.basicValue
+          res0: Int = 31337
+        """)
+      }
     }
 
     test("dep") {
@@ -193,10 +216,27 @@ object DirectiveTests extends TestSuite {
 
         @ //> using foo a
         error: (console):1:11: unrecognized directive '//> using foo'
+
+        @ //> using foo.* a
+        error: (console):1:11: unrecognized directive '//> using foo.*'
       """)
       // prefixes aren't offered as keys
       val keys = repl.interp.completeUsingDirective("//> using fo", 12).map(_._2)
       assert(keys == Some(Seq("foo.exact")))
+    }
+
+    test("malformedScriptPaths") {
+      for (input <- Seq("\"\"", ".", "..", "sub/", ".sc")) {
+        val res = check.interps.head.processExec(
+          s"//> using script $input\n",
+          0,
+          () => ()
+        )
+        res match {
+          case Res.Failure(msg) => assert(msg.contains("Malformed script path"))
+          case _ => assert({ identity(input); identity(res); false })
+        }
+      }
     }
 
     test("disabled") {

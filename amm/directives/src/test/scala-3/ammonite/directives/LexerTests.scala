@@ -170,3 +170,35 @@ class LexerTests:
     val err = tokens.collectFirst { case Token.LexError(msg, _) => msg }.get
     assertTrue(s"error message: $err", err.contains("Whitespace is required"))
   }
+
+  @Test def short_unicode_escapes_produce_LexError(): Unit = {
+    for (line <- Seq("//> using dep \"\\u12\"", "//> using dep \"\\u123\" foo")) {
+      val tokens = lexTokens(line)
+      assertTrue(s"tokens=$tokens", tokens.exists { case _: Token.LexError => true; case _ => false })
+      assertTrue(s"tokens=$tokens", !tokens.exists { case _: Token.StringLit => true; case _ => false })
+    }
+    assertEquals(
+      Seq("A"),
+      lexTokens("//> using dep \"\\u0041\"").collect { case Token.StringLit(v, _) => v }
+    )
+  }
+
+  @Test def unknown_escapes_keep_their_backslash(): Unit = {
+    val tokens = lexTokens("""//> using file "C:\dir\work"""")
+    assertEquals(Seq("C:\\dir\\work"), tokens.collect { case Token.StringLit(v, _) => v })
+  }
+
+  @Test def value_touching_closing_quote_emits_LexError(): Unit = {
+    val tokens = lexTokens("""//> using dep "a"b""")
+    val err = tokens.collectFirst { case Token.LexError(msg, _) => msg }
+    assertTrue(s"tokens=$tokens", err.exists(_.contains("Whitespace is required")))
+  }
+
+  @Test def positions_account_for_indentation_and_spaces_before_using(): Unit = {
+    val src = "  //>   using dep foo\n"
+    val result = UsingDirectivesParser.parse(src)
+    val directive = result.directives.head
+    assertEquals(src.indexOf("dep"), directive.keyPosition.offset)
+    assertEquals(src.indexOf("dep"), directive.keyPosition.column)
+    assertEquals(src.indexOf("foo"), directive.values.head.position.column)
+  }

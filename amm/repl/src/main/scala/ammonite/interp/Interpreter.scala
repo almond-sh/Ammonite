@@ -156,6 +156,8 @@ class Interpreter(
   // process, so we cache it based on the source of the code and return the
   // same result every time it gets run in the same process
   val alreadyLoadedFiles = mutable.Map.empty[CodeSource, ScriptOutput.Metadata]
+  // imports brought by the using directives of the scripts in alreadyLoadedFiles
+  private val alreadyLoadedFilesDirectiveImports = mutable.Map.empty[CodeSource, Imports]
 
   val beforeExitHooks = mutable.Buffer.empty[Any => Any]
 
@@ -232,7 +234,7 @@ class Interpreter(
       // bundled into the main `eval.imports`: instead we pass `predefImports`
       // manually throughout, and keep `eval.imports` as a relatively-clean
       // listing which only contains the imports for code a user entered.
-      processModule(_, _, autoImport = false, "", _),
+      processModuleWithDirectiveImports(_, _, autoImport = false, "", _),
       imports => predefImports = predefImports ++ imports,
       watch
     ) match {
@@ -278,7 +280,7 @@ class Interpreter(
       Res.map(hooked) {
         case res: ImportHook.Result.Source =>
           for {
-            processed <- processModule(
+            processed <- processModuleWithDirectiveImports(
               res.code,
               res.codeSource,
               autoImport = false,
@@ -293,7 +295,12 @@ class Interpreter(
             // Only $exec imports merge the scope of the imported script into your enclosing
             // scope, but those are comparatively rare.
             if (!res.exec) res.hookImports
-            else processed.blockInfo.last.finalImports ++ res.hookImports
+            else {
+              val (metadata, directiveImports) = processed
+              directiveImports ++
+                metadata.blockInfo.lastOption.fold(Imports())(_.finalImports) ++
+                res.hookImports
+            }
           }
         case res: ImportHook.Result.ClassPath =>
           if (res.plugin) headFrame.addPluginClasspath(res.files.map(_.toNIO.toUri.toURL))
@@ -669,10 +676,32 @@ class Interpreter(
       extraCode: String,
       hardcoded: Boolean,
       moduleCodeWrapper: CodeWrapper = scriptCodeWrapper
-  ): Res[ScriptOutput.Metadata] = synchronized {
+  ): Res[ScriptOutput.Metadata] =
+    processModuleWithDirectiveImports(
+      code,
+      codeSource,
+      autoImport,
+      extraCode,
+      hardcoded,
+      moduleCodeWrapper
+    ).map(_._1)
+
+  /**
+   * Like [[processModule]], also returning the imports brought by the using directives of
+   * the module (like the wrappers of the scripts of `//> using script`)
+   */
+  def processModuleWithDirectiveImports(
+      code: String,
+      codeSource: CodeSource,
+      autoImport: Boolean,
+      extraCode: String,
+      hardcoded: Boolean,
+      moduleCodeWrapper: CodeWrapper = scriptCodeWrapper
+  ): Res[(ScriptOutput.Metadata, Imports)] = synchronized {
 
     alreadyLoadedFiles.get(codeSource) match {
-      case Some(x) => Res.Success(x)
+      case Some(x) =>
+        Res.Success((x, alreadyLoadedFilesDirectiveImports.getOrElse(codeSource, Imports())))
       case None =>
         val tag = Tag(
           Interpreter.cacheTag(code.getBytes),
@@ -733,7 +762,8 @@ class Interpreter(
             tag
           )
           alreadyLoadedFiles(codeSource) = metadata
-          metadata
+          alreadyLoadedFilesDirectiveImports(codeSource) = directiveImports
+          (metadata, directiveImports)
         }
     }
   }
@@ -878,41 +908,41 @@ class Interpreter(
           )
         }
 
-        val cachedLoaded = for {
-          (classFiles, blockMetadata) <- blocks.head
-          // We don't care about the results of resolving the import hooks;
-          // Assuming they still *can* be resolved, the `envHash` check will
-          // ensure re-compile this block if the contents of any import hook
-          // changes
-          if resolveImportHooks(
+        val cachedLoaded = blocks.head.map { case (classFiles, blockMetadata) =>
+          // Import hooks are resolved again, so that their dependencies are loaded, and their
+          // scripts are run. If the contents of any import hook changed, the `envHash` check
+          // ensures the block is re-compiled, with the freshly resolved import hooks. If they
+          // can't be resolved anymore, this fails right away, without resolving them a second
+          // time below.
+          resolveImportHooks(
             blockMetadata.hookInfo.trees,
             blockMetadata.hookInfo.stmts,
             codeSource,
             scriptCodeWrapper.wrapperPath
-          ).isInstanceOf[Res.Success[_]]
-        } yield {
-          val envHash = Interpreter.cacheTag(evalClassloader.classpathHash(codeSource.path))
-          // usedEarlierDefinitions is missing from caches written by older versions, and
-          // is needed to run class-based blocks: re-compile in that case
-          if (
-            envHash != blockMetadata.id.tag.env ||
-            blockMetadata.usedEarlierDefinitions.isEmpty
-          ) {
-            compileRunBlock(blockMetadata.leadingSpaces, blockMetadata.hookInfo)
-          } else {
-            // read by class-based wrappers when they're instantiated, via InterpBridge
-            headFrame.usedEarlierDefinitions = blockMetadata.usedEarlierDefinitions.get
-            compilerManager.addToClasspath(classFiles)
-            // no source here, we only have the byte code from the cache
-            for (outputs <- frameOutputs)
-              outputs.addClassFiles(headFrame, classFiles)
+          ).flatMap { hookInfo =>
+            val envHash = Interpreter.cacheTag(evalClassloader.classpathHash(codeSource.path))
+            // usedEarlierDefinitions is missing from caches written by older versions, and
+            // is needed to run class-based blocks: re-compile in that case
+            if (
+              envHash != blockMetadata.id.tag.env ||
+              blockMetadata.usedEarlierDefinitions.isEmpty
+            ) {
+              compileRunBlock(blockMetadata.leadingSpaces, hookInfo)
+            } else {
+              // read by class-based wrappers when they're instantiated, via InterpBridge
+              headFrame.usedEarlierDefinitions = blockMetadata.usedEarlierDefinitions.get
+              compilerManager.addToClasspath(classFiles)
+              // no source here, we only have the byte code from the cache
+              for (outputs <- frameOutputs)
+                outputs.addClassFiles(headFrame, classFiles)
 
-            val cls = eval.loadClass(blockMetadata.id.wrapperPath, classFiles)
-            val evaluated =
-              try cls.map(eval.evalMain(_, evalClassloader))
-              catch Evaluator.userCodeExceptionHandler
+              val cls = eval.loadClass(blockMetadata.id.wrapperPath, classFiles)
+              val evaluated =
+                try cls.map(eval.evalMain(_, evalClassloader))
+                catch Evaluator.userCodeExceptionHandler
 
-            evaluated.map(_ => blockMetadata)
+              evaluated.map(_ => blockMetadata)
+            }
           }
         }
 

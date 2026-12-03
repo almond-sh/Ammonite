@@ -44,6 +44,22 @@ object JdwpTests extends TestSuite {
   }
 
   val tests = Tests {
+    test("agentOptions") {
+      assert(
+        Jdwp.agentOptions("-agentlib:jdwp=onjcmd=y,address=127.0.0.1:0") ==
+          List("onjcmd=y", "address=127.0.0.1:0")
+      )
+      assert(
+        Jdwp.agentOptions("-Xrunjdwp:address=1234,server=y") == List("address=1234", "server=y")
+      )
+    }
+
+    test("parseAddress") {
+      assert(Jdwp.parseAddress("dt_socket:41234") == Some(("127.0.0.1", 41234)))
+      assert(Jdwp.parseAddress("0.0.0.0:41234") == Some(("127.0.0.1", 41234)))
+      assert(Jdwp.parseAddress("localhost:70000").isEmpty)
+    }
+
     test("javaOptions") {
       val onjcmd = Jdwp.javaOptions(21, isWindows = false)
       assert(onjcmd.head.split(',').contains("onjcmd=y"))

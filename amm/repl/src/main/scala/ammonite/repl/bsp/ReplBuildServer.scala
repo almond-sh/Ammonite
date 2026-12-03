@@ -2,7 +2,7 @@ package ammonite.repl.bsp
 
 import java.net.URI
 import java.nio.file.Paths
-import java.util.concurrent.CompletableFuture
+import java.util.concurrent.{CompletableFuture, Executor, RejectedExecutionException}
 
 import ch.epfl.scala.bsp4j._
 import org.eclipse.lsp4j.jsonrpc.ResponseErrorException
@@ -26,12 +26,57 @@ import scala.util.control.NonFatal
  * scripts.
  *
  * @param onExit called when the client sends `build/exit`
+ * @param executor runs the computations of the answers to requests. Some of them read files
+ *                 (like JARs, to find compiler plugins), which shouldn't block the thread
+ *                 reading the messages of the client, that LSP4J calls us from.
  */
-class ReplBuildServer(session: ReplBspSession, onExit: () => Unit) extends BuildServer
+class ReplBuildServer(
+    session: ReplBspSession,
+    onExit: () => Unit,
+    executor: Executor = ReplBuildServer.callerThread
+) extends BuildServer
     with ScalaBuildServer
     with JavaBuildServer
     with ScalaScriptBuildServer {
   import ReplBuildServer._
+
+  @volatile private var initialized = false
+  @volatile private var shutdown = false
+
+  /**
+   * Whether the client can be sent notifications: once it sent `build/initialized`, and until
+   * it sends `build/shutdown`
+   */
+  def acceptsNotifications: Boolean =
+    initialized && !shutdown
+
+  /** Answers a request, unless the client asked us to shut down already */
+  private def future[T](t: => T): CompletableFuture[T] =
+    if (shutdown)
+      failed(new ResponseErrorException(
+        new ResponseError(
+          ResponseErrorCode.InvalidRequest,
+          "Build server is shutting down",
+          null
+        )
+      ))
+    else
+      async(t)
+
+  private def async[T](t: => T): CompletableFuture[T] = {
+    val f = new CompletableFuture[T]
+    val task: Runnable = () =>
+      try f.complete(t)
+      catch {
+        case NonFatal(e) => f.completeExceptionally(e)
+      }
+    try executor.execute(task)
+    catch {
+      // like when the BSP server is closing
+      case e: RejectedExecutionException => f.completeExceptionally(e)
+    }
+    f
+  }
 
   def buildInitialize(params: InitializeBuildParams): CompletableFuture[InitializeBuildResult] =
     future {
@@ -40,7 +85,8 @@ class ReplBuildServer(session: ReplBspSession, onExit: () => Unit) extends Build
       capabilities.setInverseSourcesProvider(true)
       capabilities.setDependencySourcesProvider(true)
       capabilities.setDependencyModulesProvider(false)
-      capabilities.setResourcesProvider(true)
+      // we have no resources
+      capabilities.setResourcesProvider(false)
       capabilities.setOutputPathsProvider(true)
       capabilities.setBuildTargetChangedProvider(true)
       capabilities.setJvmRunEnvironmentProvider(false)
@@ -48,9 +94,12 @@ class ReplBuildServer(session: ReplBspSession, onExit: () => Unit) extends Build
       capabilities.setCanReload(true)
       new InitializeBuildResult("ammonite", ammonite.Constants.version, bspVersion, capabilities)
     }
-  def onBuildInitialized(): Unit = ()
-  def buildShutdown(): CompletableFuture[Object] =
-    future(null)
+  def onBuildInitialized(): Unit =
+    initialized = true
+  def buildShutdown(): CompletableFuture[Object] = {
+    shutdown = true
+    completed(null)
+  }
   def onBuildExit(): Unit =
     onExit()
 
@@ -100,12 +149,14 @@ class ReplBuildServer(session: ReplBspSession, onExit: () => Unit) extends Build
   ): CompletableFuture[InverseSourcesResult] =
     future {
       val pathOpt =
-        try Some(os.Path(Paths.get(new URI(params.getTextDocument.getUri))))
+        try Some(realPath(os.Path(Paths.get(new URI(params.getTextDocument.getUri)))))
         catch { case NonFatal(_) => None }
       val targets = pathOpt.toSeq.flatMap { path =>
         session.frames.filter { frame =>
           session.sources(frame).exists { source =>
-            source.path == path || source.wrapped.exists(_.path == path)
+            // comparing real paths, so that paths going through symbolic links (like /tmp on
+            // macOS), or with a different case on Windows, match too
+            realPath(source.path) == path || source.wrapped.exists(w => realPath(w.path) == path)
           }
         }
       }
@@ -147,7 +198,9 @@ class ReplBuildServer(session: ReplBspSession, onExit: () => Unit) extends Build
     future {
       val items = session.framesFor(params.getTargets).map {
         case (id, frame) =>
-          val dir = session.outputs.frameDirectory(frame)
+          // Not the frame directory, which also has its sources, that clients shouldn't
+          // exclude from watching or indexing
+          val dir = session.outputs.classesDirectory(frame)
           val path = new OutputPathItem(uri(dir) + "/", OutputPathItemKind.DIRECTORY)
           new OutputPathsItem(id, List(path).asJava)
       }
@@ -239,15 +292,24 @@ object ReplBuildServer {
   private def uri(path: os.Path): String =
     ReplBspSession.uri(path.toNIO)
 
-  // All our answers are computed quickly from in-memory data, no need to off-load them
-  private def future[T](t: => T): CompletableFuture[T] =
+  /** Runs tasks in the thread submitting them */
+  val callerThread: Executor = (r: Runnable) => r.run()
+
+  private def realPath(path: os.Path): os.Path =
+    try os.Path(path.toNIO.toRealPath())
+    catch { case NonFatal(_) => path }
+
+  private def completed[T](t: => T): CompletableFuture[T] =
     try CompletableFuture.completedFuture(t)
     catch {
-      case NonFatal(e) =>
-        val f = new CompletableFuture[T]
-        f.completeExceptionally(e)
-        f
+      case NonFatal(e) => failed(e)
     }
+
+  private def failed[T](e: Throwable): CompletableFuture[T] = {
+    val f = new CompletableFuture[T]
+    f.completeExceptionally(e)
+    f
+  }
 
   private def notSupported[T](method: String): CompletableFuture[T] = {
     val f = new CompletableFuture[T]

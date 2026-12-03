@@ -69,6 +69,15 @@ object Jdwp {
       .flatten
       .filter(arg => arg.startsWith("-agentlib:jdwp=") || arg.startsWith("-Xrunjdwp:"))
 
+  /** The options of a JDWP agent argument, like `server=y` or `address=…` */
+  private[debugger] def agentOptions(arg: String): List[String] = {
+    val options =
+      if (arg.startsWith("-agentlib:jdwp=")) arg.stripPrefix("-agentlib:jdwp=")
+      else if (arg.startsWith("-Xrunjdwp:")) arg.stripPrefix("-Xrunjdwp:")
+      else ""
+    options.split(',').toList.filter(_.nonEmpty)
+  }
+
   /** Whether the current JVM runs with a JDWP agent */
   def agentLoaded(): Boolean =
     jdwpArgs.nonEmpty
@@ -99,10 +108,10 @@ object Jdwp {
   }
 
   private def startsOnCommand: Boolean =
-    jdwpArgs.exists(_.split(',').contains("onjcmd=y"))
+    jdwpArgs.exists(agentOptions(_).contains("onjcmd=y"))
 
   private def startsOnThrow: Boolean =
-    jdwpArgs.exists(_.split(',').contains(s"onthrow=${classOf[StartListening].getName}"))
+    jdwpArgs.exists(agentOptions(_).contains(s"onthrow=${classOf[StartListening].getName}"))
 
   /**
    * Runs the `VM.start_java_debugging` diagnostic command, like `jcmd <pid>
@@ -150,22 +159,24 @@ object Jdwp {
   // if it has a non-zero port
   private def commandLineAddress(): Option[String] =
     jdwpArgs
-      .flatMap { arg =>
-        arg.dropWhile(c => c != '=' && c != ':').drop(1).split(',').toList
-      }
+      .flatMap(agentOptions)
       .collectFirst {
         case opt if opt.startsWith("address=") => opt.stripPrefix("address=")
       }
       .filter(addr => !addr.endsWith(":0") && addr != "0")
 
-  private def parseAddress(address0: String): Option[(String, Int)] = {
+  private[debugger] def parseAddress(address0: String): Option[(String, Int)] = {
     // the agent property looks like "dt_socket:41234"
     val address = address0.stripPrefix("dt_socket:")
     val idx = address.lastIndexOf(':')
     val (host, port) =
       if (idx < 0) ("127.0.0.1", address)
       else (address.take(idx), address.drop(idx + 1))
-    val host0 = if (host.isEmpty || host == "*") "127.0.0.1" else host
-    Try(port.toInt).toOption.filter(_ > 0).map((host0, _))
+    // the agent listens on all interfaces with these, we connect to it via the loopback one
+    val host0 =
+      if (host.isEmpty || host == "*" || host == "0.0.0.0") "127.0.0.1"
+      else if (host == "::" || host == "[::]") "::1"
+      else host
+    Try(port.toInt).toOption.filter(p => p > 0 && p <= 65535).map((host0, _))
   }
 }

@@ -196,7 +196,8 @@ final class ScriptCompiler(
       classPathWhitelist,
       codeWrapper,
       wd,
-      settingsArgs,
+      // the options of the `//> using option` directives of the script
+      settingsArgs ++ module.options.extraScalacOptions,
       module,
       dependencies,
       moduleTarget(module),

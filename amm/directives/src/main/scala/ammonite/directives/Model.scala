@@ -95,12 +95,20 @@ final case class UsingDirectivesResult(
  * @param lineNum
  *   0-indexed line number in the original source file
  * @param lineStartOffset
- *   absolute offset of the first character of this line in the source file
+ *   absolute offset of the `//>` of this line in the source file
+ * @param column
+ *   0-indexed column of the `//>` of this line in the source file
+ * @param usingShift
+ *   number of characters to add to indices from `using` onwards in `content`, to get indices in
+ *   the original line (`content` always has a single space between `//>` and `using`, unlike
+ *   the original line)
  */
 final case class DirectiveLine(
     content: String,
     lineNum: Int,
-    lineStartOffset: Int
+    lineStartOffset: Int,
+    column: Int = 0,
+    usingShift: Int = 0
 )
 
 /** Result of the comment extraction phase. */

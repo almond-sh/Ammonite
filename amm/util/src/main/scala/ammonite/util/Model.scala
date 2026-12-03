@@ -198,7 +198,8 @@ object Ref {
   implicit def refer[T](t: T): Ref[T] = Ref(t)
 
   def live[T](value0: () => T) = new Ref[T] {
-    var value: () => T = value0
+    // volatile, as refs like the frames of a session are read by other threads
+    @volatile var value: () => T = value0
     def live() = value
     def apply() = value()
     def update(t: T) = value = () => t

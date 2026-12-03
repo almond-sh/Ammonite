@@ -146,6 +146,7 @@ class Repl(
         compilerBuilder.scalaVersion,
         ammonite.Constants.version,
         () => interp.repositories(),
+        () => interp.scalacOptions,
         initialClassLoader,
         printer.outStream,
         colors,
@@ -238,7 +239,7 @@ class Repl(
         () => sess0.liveFrames,
         outputs,
         interp.scalaVersion,
-        interp.scalacOptions ++ interp.bspSemanticDbOptions,
+        () => interp.scalacOptions ++ interp.bspSemanticDbOptions,
         Classpath.classpath(initialClassLoader)
       )
       val server = ReplBspServer.start(socket, session, printer.error)

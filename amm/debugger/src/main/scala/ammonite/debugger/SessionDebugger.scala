@@ -11,6 +11,7 @@ import scala.collection.mutable
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration.DurationInt
 import scala.util.Try
+import scala.util.control.NonFatal
 
 /**
  * Debugs the code of an Ammonite session (REPL, Almond kernel, …), from the JVM of the session
@@ -68,6 +69,12 @@ final class SessionDebugger(
 
   private var adapterOpt = Option.empty[(DebugAdapter, DapClient)]
   private var started = false
+
+  /** The debug adapter being started, if it is, see [[initialize]] */
+  private var starting = Option.empty[Future[DapClient]]
+
+  /** Whether [[shutdown]] was called */
+  private var isShutdown = false
 
   /** Breakpoints of inputs, by input key: DAP `SourceBreakpoint`s, with lines in the inputs */
   private val breakpoints0 = new mutable.LinkedHashMap[String, Seq[ujson.Obj]]
@@ -156,8 +163,8 @@ final class SessionDebugger(
   ): Future[ujson.Obj] = {
     val shifted = bps.map { bp =>
       val bp0 = ujson.Obj.from(bp.value)
-      for (line <- bp.value.get("line"))
-        bp0("line") = line.num.toInt + input.lineOffset
+      for (line <- Json.numField(bp, "line"))
+        bp0("line") = line.toInt + input.lineOffset
       bp0
     }
     client.request(
@@ -168,7 +175,7 @@ final class SessionDebugger(
           "path" -> s"dap-fqcn:${fullName(input.wrapperName)}"
         ),
         "breakpoints" -> ujson.Arr(shifted: _*),
-        "lines" -> ujson.Arr(shifted.flatMap(_.value.get("line")): _*)
+        "lines" -> ujson.Arr(shifted.flatMap(Json.field(_, "line")): _*)
       )
     )
   }
@@ -184,7 +191,7 @@ final class SessionDebugger(
     Future(client()).flatMap(_.request(command, args))
 
   private def onEvent(event: ujson.Obj): Unit = {
-    val eventName = event.value.get("event").map(_.str).getOrElse("")
+    val eventName = Json.strField(event, "event").getOrElse("")
     val body = event.value.get("body").collect { case o: ujson.Obj => o }
     def threadId = body.flatMap(_.value.get("threadId")).collect { case n: ujson.Num =>
       n.num.toLong
@@ -238,40 +245,98 @@ final class SessionDebugger(
    *
    * @param args arguments of the `initialize` request
    */
-  def initialize(args: ujson.Obj): Future[ujson.Obj] =
-    Future {
-      lock.synchronized {
-        if (adapterOpt.isEmpty) {
-          // the adapter only ever suspends all threads via pause requests, which we restrict to
-          // the thread running inputs anyway
-          val adapter = startAdapter(name => executeThreadName.contains(name))
-          for ((classNames, shift) <- lineShifts)
-            adapter.lineShift(classNames, shift)
-          val socket = new Socket(adapter.uri.getHost, adapter.uri.getPort)
-          val client = new DapClient(
-            socket,
-            onEvent,
-            () => onAdapterClosed(),
-            log
-          )
-          adapterOpt = Some((adapter, client))
-        }
-        adapterOpt.get._2
+  def initialize(args: ujson.Obj): Future[ujson.Obj] = {
+    // The debug adapter is started without holding lock, as that can take a while (it
+    // fetches the adapter and its dependencies the first time), during which the other
+    // methods (like beforeRun, called before each input runs) need lock. Concurrent calls
+    // share the same start.
+    val clientFuture = lock.synchronized {
+      adapterOpt match {
+        case Some((_, client)) if !client.isClosed => Future.successful(client)
+        case _ =>
+          starting.getOrElse {
+            val f = Future(startAdapterAndConnect())
+            starting = Some(f)
+            f
+          }
       }
-    }.flatMap { client =>
+    }
+    clientFuture.flatMap { client =>
       client.request("initialize", args)
     }
+  }
 
-  private def onAdapterClosed(): Unit = {
-    val wasStarted = lock.synchronized {
-      val wasStarted = started
-      for ((adapter, _) <- adapterOpt)
-        adapter.stop()
-      adapterOpt = None
-      started = false
-      stoppedThreads0.clear()
-      wasStarted
+  private def startAdapterAndConnect(): DapClient = {
+    val res = Try {
+      // the adapter only ever suspends all threads via pause requests, which we restrict to
+      // the thread running inputs anyway
+      val adapter =
+        try startAdapter(name => executeThreadName.contains(name))
+        catch {
+          // like when classes of the adapter are missing: not a NonFatal exception, that
+          // would escape Try and the future of this start, which would then never complete
+          case e: LinkageError =>
+            throw new Exception(s"Error loading the debug adapter: $e", e)
+        }
+      val clientTry = Try {
+        val socket = new Socket(adapter.uri.getHost, adapter.uri.getPort)
+        try new DapClient(socket, onEvent, () => onAdapterClosed(adapter), log)
+        catch {
+          case NonFatal(e) =>
+            Try(socket.close())
+            throw e
+        }
+      }
+      val registered = clientTry.flatMap { client =>
+        Try {
+          lock.synchronized {
+            if (isShutdown)
+              throw new Exception("Debugger shut down")
+            // line shifts are passed while holding lock, so that we can't miss the ones
+            // beforeRun adds meanwhile
+            for ((classNames, shift) <- lineShifts)
+              adapter.lineShift(classNames, shift)
+            for ((formerAdapter, formerClient) <- adapterOpt) {
+              // a former adapter whose connection got closed
+              formerClient.close()
+              formerAdapter.stop()
+            }
+            adapterOpt = Some((adapter, client))
+            starting = None
+          }
+          client
+        }
+      }
+      for (e <- registered.failed) {
+        for (client <- clientTry)
+          client.close()
+        Try(adapter.stop())
+      }
+      registered.get
     }
+    for (_ <- res.failed)
+      lock.synchronized { starting = None }
+    res.get
+  }
+
+  /** Called when the connection to an adapter is closed, by us or by the adapter */
+  private def onAdapterClosed(adapter: DebugAdapter): Unit = {
+    val (current, wasStarted) = lock.synchronized {
+      adapterOpt match {
+        case Some((adapter0, _)) if adapter0 eq adapter =>
+          val wasStarted = started
+          adapterOpt = None
+          started = false
+          stoppedThreads0.clear()
+          clearStepState()
+          (true, wasStarted)
+        case _ =>
+          // closed by disconnect or shutdown, that stop the adapter themselves
+          (false, false)
+      }
+    }
+    if (current)
+      adapter.stop()
     if (wasStarted)
       log.debug("Connection to the debug adapter closed")
   }
@@ -280,49 +345,45 @@ final class SessionDebugger(
    * Attaches the debug adapter to the JVM of the session, once [[initialize]] was called, and
    * sets the breakpoints of the inputs that were already run
    */
-  def attach(): Future[ujson.Obj] = {
-    val client0 = client()
-    // The debug adapter keeps its JDWP connection open across sessions (see
-    // SafeVirtualMachineManager in the debug-adapter module), and the agent stops listening once
-    // connected, so the address only matters the first time
-    val (host, port) = lock.synchronized {
-      lastJdwpAddress match {
-        case Some(addr) => addr
-        case None =>
-          val addr = jdwpAddress().fold(err => throw new Exception(err), identity)
-          lastJdwpAddress = Some(addr)
-          addr
+  def attach(): Future[ujson.Obj] =
+    Future(client()).flatMap { client0 =>
+      // The debug adapter keeps its JDWP connection open across sessions (see
+      // SafeVirtualMachineManager in the debug-adapter module), and the agent stops listening
+      // once connected, so the address only matters the first time
+      val (host, port) = lock.synchronized(lastJdwpAddress).getOrElse {
+        jdwpAddress().fold(err => throw new Exception(err), identity)
       }
-    }
-    val args = ujson.Obj(
-      "hostName" -> host,
-      "port" -> port,
-      "timeout" -> 30000,
-      "sourcePaths" -> ujson.Arr(sourcePaths().map(ujson.Str(_)): _*)
-    )
-    for {
-      resp <- client0.request("attach", args)
-      _ <-
-        if (resp.value.get("success").exists(_.bool))
-          client0.request("configurationDone").map { done =>
-            if (!done.value.get("success").exists(_.bool))
-              log.warn(s"configurationDone failed: ${ujson.write(done)}")
+      val args = ujson.Obj(
+        "hostName" -> host,
+        "port" -> port,
+        "timeout" -> 30000,
+        "sourcePaths" -> ujson.Arr(sourcePaths().map(ujson.Str(_)): _*)
+      )
+      client0.request("attach", args).flatMap { resp =>
+        if (!succeeded(resp)) Future.successful(resp)
+        else {
+          // only remembered once attaching worked
+          lock.synchronized {
+            lastJdwpAddress = Some((host, port))
           }
-        else
-          Future.successful(())
-      _ = lock.synchronized {
-        started = resp.value.get("success").exists(_.bool)
-      }
-      // breakpoints set earlier, for inputs that were already run
-      _ <- Future.sequence {
-        lock.synchronized(breakpoints0.toVector).flatMap {
-          case (key, bps) =>
-            lock.synchronized(inputsByKey.getOrElse(key, Vector.empty))
-              .map(setWrapperBreakpoints(client0, _, bps))
+          for {
+            done <- client0.request("configurationDone")
+            _ = if (!succeeded(done)) log.warn(s"configurationDone failed: ${ujson.write(done)}")
+            _ = lock.synchronized {
+              started = true
+            }
+            // breakpoints set earlier, for inputs that were already run
+            _ <- Future.sequence {
+              lock.synchronized(breakpoints0.toVector).flatMap {
+                case (key, bps) =>
+                  lock.synchronized(inputsByKey.getOrElse(key, Vector.empty))
+                    .map(setWrapperBreakpoints(client0, _, bps))
+              }
+            }
+          } yield resp
         }
       }
-    } yield resp
-  }
+    }
 
   /**
    * Sets the breakpoints of an input, replacing the former ones
@@ -349,11 +410,9 @@ final class SessionDebugger(
     }
     setAll.map { responses =>
       responses.lastOption.map { resp =>
-        resp.value.get("body")
-          .flatMap(_.obj.get("breakpoints"))
-          .toSeq
-          .flatMap(_.arr)
-          .map(_.obj.get("verified").exists(_.bool))
+        Json.objField(resp, "body").toSeq
+          .flatMap(Json.arrField(_, "breakpoints"))
+          .map(Json.boolField(_, "verified").contains(true))
       }
     }
   }
@@ -377,9 +436,7 @@ final class SessionDebugger(
     body match {
       case None => resp
       case Some(body0) =>
-        val frames = body0.value.get("stackFrames").toSeq.flatMap(_.arr).collect {
-          case o: ujson.Obj => o
-        }
+        val frames = Json.objsField(body0, "stackFrames")
         val mapped = frames.map(frame => (frame, mapFrame(frame)))
         val lastInputFrameIdx = mapped.lastIndexWhere(_._2.nonEmpty)
         val kept =
@@ -421,7 +478,10 @@ final class SessionDebugger(
     val name = source.flatMap(_.value.get("name")).collect { case ujson.Str(s) => s }
     val path = source.flatMap(_.value.get("path")).collect { case ujson.Str(s) => s }
     val wrapperNameOpt = name
-      .orElse(path.map(p => p.substring(p.lastIndexOf(File.separatorChar) + 1)))
+      .orElse(path.map { p =>
+        // '/' is a separator on Windows too
+        p.substring(math.max(p.lastIndexOf('/'), p.lastIndexOf(File.separatorChar)) + 1)
+      })
       .filter(_.endsWith(".sc"))
       .map(_.stripSuffix(".sc"))
     wrapperNameOpt.flatMap(name => lock.synchronized(inputsByWrapper.get(name)))
@@ -430,15 +490,20 @@ final class SessionDebugger(
   private def mapFrame(frame: ujson.Obj): Option[ujson.Obj] =
     for {
       input <- frameInput(frame)
-      line <- frame.value.get("line").map(_.num.toInt)
+      line <- Json.numField(frame, "line").map(_.toInt)
       inputLine = line - input.lineOffset
       if inputLine >= 1 && inputLine <= input.userCodeLines
       if !inOuterWrapper(frame, input)
     } yield {
       val frame0 = ujson.Obj.from(frame.value)
       frame0("line") = inputLine
-      for (endLine <- frame.value.get("endLine").collect { case n: ujson.Num => n.num.toInt })
-        frame0("endLine") = endLine - input.lineOffset
+      // no end line rather than one before the line (like when the end line is unknown, 0)
+      frame0.value.remove("endLine")
+      for {
+        endLine <- Json.numField(frame, "endLine").map(_.toInt)
+        inputEndLine = endLine - input.lineOffset
+        if inputEndLine >= inputLine
+      } frame0("endLine") = inputEndLine
       frame0("source") = ujson.Obj(
         "name" -> input.sourceName,
         "path" -> input.sourcePath
@@ -507,11 +572,7 @@ final class SessionDebugger(
 
   private def stackFrames(client: DapClient, threadId: Long): Future[Seq[ujson.Obj]] =
     client.request("stackTrace", ujson.Obj("threadId" -> threadId.toDouble)).map { resp =>
-      resp.value.get("body")
-        .flatMap(_.obj.get("stackFrames"))
-        .toSeq
-        .flatMap(_.arr)
-        .collect { case o: ujson.Obj => o }
+      Json.objField(resp, "body").toSeq.flatMap(Json.objsField(_, "stackFrames"))
     }
 
   /**
@@ -519,9 +580,10 @@ final class SessionDebugger(
    * the results of inputs, as it has the line numbers of the statements whose results it
    * prints. We resume the thread then.
    */
-  private def onBreakpointStopped(event: ujson.Obj, threadId: Long): Future[Unit] = {
-    val client0 = client()
-    stackFrames(client0, threadId).flatMap { frames =>
+  private def onBreakpointStopped(event: ujson.Obj, threadId: Long): Future[Unit] =
+    Future(client()).flatMap { client0 =>
+      stackFrames(client0, threadId).map((client0, _))
+    }.flatMap { case (client0, frames) =>
       if (isPrintingResults(frames))
         client0.request("continue", ujson.Obj("threadId" -> threadId.toDouble)).map(_ => ())
       else if (frames.headOption.exists(isSteppedOutOf)) {
@@ -545,7 +607,6 @@ final class SessionDebugger(
           sendEvent(event)
         }
     }
-  }
 
   // Step filtering, see onStepStopped
 
@@ -557,6 +618,21 @@ final class SessionDebugger(
 
   /** Number of steps we sent ourselves since the last step requested by the client */
   private val autoSteps = new mutable.HashMap[Long, Int]
+
+  /** Forgets the step filtering state of a thread, or of all threads; call with lock held */
+  private def clearStepState(threadId: Option[Long] = None): Unit =
+    threadId match {
+      case Some(id) =>
+        lastStep -= id
+        stepAfter -= id
+        autoSteps -= id
+        stepOutEvent -= id
+      case None =>
+        lastStep.clear()
+        stepAfter.clear()
+        autoSteps.clear()
+        stepOutEvent.clear()
+    }
 
   /**
    * Breakpoint events whose thread we're stepping out of [[stepOutOf]] frames, to be reported
@@ -590,8 +666,10 @@ final class SessionDebugger(
    * of inputs for the code of the session (past the end of an input, say), we resume the thread
    * rather than stopping in the session. Frames of libraries called by inputs are kept.
    */
-  private def onStepStopped(event: ujson.Obj, threadId: Long): Future[Unit] = {
-    val client0 = client()
+  private def onStepStopped(event: ujson.Obj, threadId: Long): Future[Unit] =
+    Future(client()).flatMap(onStepStopped(_, event, threadId))
+
+  private def onStepStopped(client0: DapClient, event: ujson.Obj, threadId: Long): Future[Unit] = {
     def again(command: String): Future[Unit] = {
       lock.synchronized(autoSteps(threadId) = autoSteps.getOrElse(threadId, 0) + 1)
       client0.request(command, ujson.Obj("threadId" -> threadId.toDouble)).map(_ => ())
@@ -599,6 +677,8 @@ final class SessionDebugger(
     def report(): Unit = {
       val event0 = lock.synchronized {
         autoSteps -= threadId
+        // when giving up after too many steps
+        stepAfter -= threadId
         stoppedThreads0 += threadId
         stepOutEvent.remove(threadId).getOrElse(event)
       }
@@ -635,8 +715,7 @@ final class SessionDebugger(
                   .request("continue", ujson.Obj("threadId" -> threadId.toDouble))
                   .map { _ =>
                     lock.synchronized {
-                      autoSteps -= threadId
-                      stepOutEvent -= threadId
+                      clearStepState(Some(threadId))
                       stoppedThreads0 -= threadId
                     }
                     sendEvent(continuedEvent(threadId))
@@ -653,19 +732,17 @@ final class SessionDebugger(
    * Pausing all threads would pause the session itself, and leave it unable to process
    * requests, so we only ever pause the thread running inputs, unless asked for another one
    */
-  def pause(threadIdOpt: Option[Long]): Future[ujson.Obj] = {
-    val client0 = client()
-    client0.request("threads").flatMap { threadsResp =>
-      val threads = threadsResp.value.get("body")
-        .flatMap(_.obj.get("threads"))
-        .toSeq
-        .flatMap(_.arr)
-        .map(_.obj)
-      val ids = threads.flatMap(_.get("id").map(_.num.toLong)).toSet
+  def pause(threadIdOpt: Option[Long]): Future[ujson.Obj] =
+    Future(client()).flatMap { client0 =>
+      client0.request("threads").map((client0, _))
+    }.flatMap { case (client0, threadsResp) =>
+      val threads = Json.objField(threadsResp, "body").toSeq
+        .flatMap(Json.objsField(_, "threads"))
+      val ids = threads.flatMap(Json.numField(_, "id").map(_.toLong)).toSet
       val threadIdOpt0 = threadIdOpt.filter(ids).orElse {
         executeThreadName.flatMap { name =>
-          threads.find(_.get("name").exists(_.str == s"Thread [$name]"))
-            .flatMap(_.get("id").map(_.num.toLong))
+          threads.find(Json.strField(_, "name").contains(s"Thread [$name]"))
+            .flatMap(Json.numField(_, "id").map(_.toLong))
         }
       }
       threadIdOpt0 match {
@@ -675,7 +752,6 @@ final class SessionDebugger(
           Future.failed(new Exception("No thread to pause"))
       }
     }
-  }
 
   /**
    * Resumes threads
@@ -683,33 +759,53 @@ final class SessionDebugger(
    * The adapter doesn't send continued events for continue requests (DAP doesn't require it),
    * we send some to the event handler for each thread that was resumed.
    */
-  def continueThreads(threadIds: Seq[Long]): Future[ujson.Obj] = {
-    val client0 = client()
-    lock.synchronized(stoppedThreads0 --= threadIds)
-    val res = Future
-      .sequence(
-        threadIds.map(id => client0.request("continue", ujson.Obj("threadId" -> id.toDouble)))
-      )
-      .map { responses =>
-        responses.lastOption match {
-          case Some(last) =>
-            val last0 = ujson.Obj.from(last.value)
-            last0("body") = ujson.Obj("allThreadsContinued" -> (threadIds.length > 1))
-            last0
-          case None =>
-            ujson.Obj("success" -> true, "body" -> ujson.Obj())
+  def continueThreads(threadIds: Seq[Long]): Future[ujson.Obj] =
+    Future(client()).flatMap { client0 =>
+      Future.sequence(
+        threadIds.map { id =>
+          client0.request("continue", ujson.Obj("threadId" -> id.toDouble)).map(id -> _)
         }
+      )
+    }.map { responses =>
+      // only the threads that were actually resumed are not stopped any more
+      val continued = responses.collect { case (id, resp) if succeeded(resp) => id }
+      lock.synchronized {
+        stoppedThreads0 --= continued
+        for (id <- continued)
+          clearStepState(Some(id))
       }
-    res.map { resp =>
-      if (resp.value.get("success").contains(ujson.True))
-        for (id <- threadIds)
-          sendEvent(continuedEvent(id))
-      resp
+      for (id <- continued)
+        sendEvent(continuedEvent(id))
+      responses.map(_._2).find(!succeeded(_)) match {
+        case Some(failed) => failed
+        case None =>
+          responses.lastOption match {
+            case Some((_, last)) =>
+              val last0 = ujson.Obj.from(last.value)
+              // only the threads we were asked for were resumed
+              last0("body") = ujson.Obj("allThreadsContinued" -> false)
+              last0
+            case None =>
+              ujson.Obj("success" -> true, "body" -> ujson.Obj())
+          }
+      }
     }
-  }
 
   /** Disconnects the debug adapter, without terminating the session */
-  def disconnect(args: ujson.Obj = ujson.Obj()): Future[ujson.Obj] = {
+  def disconnect(args: ujson.Obj = ujson.Obj()): Future[ujson.Obj] =
+    disconnect0(args, keepBreakpoints = false)
+
+  /**
+   * Disconnects the debug adapter, keeping the breakpoints of inputs, that the next
+   * [[initialize]] and [[attach]] (with a new debug adapter) set again
+   *
+   * The debug adapter reads the class path of the session (to compile expressions, find the
+   * sources of classes, …) when it attaches: this allows to start a new one once it changed.
+   */
+  def detach(): Future[ujson.Obj] =
+    disconnect0(ujson.Obj(), keepBreakpoints = true)
+
+  private def disconnect0(args: ujson.Obj, keepBreakpoints: Boolean): Future[ujson.Obj] = {
     val args0 = ujson.Obj.from(args.value)
     // Never terminate the session
     args0("terminateDebuggee") = false
@@ -717,15 +813,20 @@ final class SessionDebugger(
     val res = request("disconnect", args0)
     res.andThen {
       case _ =>
-        lock.synchronized {
+        val former = lock.synchronized {
           started = false
-          breakpoints0.clear()
+          if (!keepBreakpoints)
+            breakpoints0.clear()
           stoppedThreads0.clear()
-          for ((adapter, client) <- adapterOpt) {
-            client.close()
-            adapter.stop()
-          }
+          clearStepState()
+          val former = adapterOpt
           adapterOpt = None
+          former
+        }
+        // not holding lock, as closing the client calls onAdapterClosed from its thread
+        for ((adapter, client) <- former) {
+          client.close()
+          adapter.stop()
         }
     }
   }
@@ -737,14 +838,21 @@ final class SessionDebugger(
    * completes futures whose callbacks still need to run there. Its threads are daemon ones,
    * that go away once idle.
    */
-  def shutdown(): Unit =
-    lock.synchronized {
-      for ((adapter, client) <- adapterOpt) {
-        client.close()
-        adapter.stop()
-      }
+  def shutdown(): Unit = {
+    val former = lock.synchronized {
+      // adapters being started get stopped once they are
+      isShutdown = true
+      started = false
+      clearStepState()
+      val former = adapterOpt
       adapterOpt = None
+      former
     }
+    for ((adapter, client) <- former) {
+      client.close()
+      adapter.stop()
+    }
+  }
 }
 
 object SessionDebugger {
@@ -888,8 +996,9 @@ object SessionDebugger {
       Some(
         resp.value.get("message").collect { case ujson.Str(s) => s }
           .orElse(
-            resp.value.get("body").flatMap(_.obj.get("error")).flatMap(_.obj.get("format"))
-              .collect { case ujson.Str(s) => s }
+            Json.objField(resp, "body")
+              .flatMap(Json.objField(_, "error"))
+              .flatMap(Json.strField(_, "format"))
           )
           .getOrElse("Request failed")
       )

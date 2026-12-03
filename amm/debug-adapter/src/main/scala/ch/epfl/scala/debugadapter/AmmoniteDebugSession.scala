@@ -43,28 +43,39 @@ object AmmoniteDebugSession {
     val mapField = classOf[ProviderContext].getDeclaredField("providerMap")
     mapField.setAccessible(true)
     val former = mapField.get(context).asInstanceOf[java.util.Map[Class[_], AnyRef]]
+    val vmManagerProvider: IVirtualMachineManagerProvider =
+      new IVirtualMachineManagerProvider {
+        def getVirtualMachineManager: VirtualMachineManager = vmManager
+      }
+    // concurrent, as providers are registered by the thread handling the attach request,
+    // while others may read them
     val providers: java.util.Map[Class[_], AnyRef] =
-      new java.util.HashMap[Class[_], AnyRef](former) {
+      new java.util.concurrent.ConcurrentHashMap[Class[_], AnyRef] {
         override def put(key: Class[_], value: AnyRef): AnyRef = {
           val value0 = (value, tastyLines) match {
+            // never let the adapter use the actual JDI virtual machine manager, that would let
+            // it suspend all the threads of the JVM it runs in
+            case _ if key == classOf[IVirtualMachineManagerProvider] => vmManagerProvider
             case (provider: StackTraceProvider, Some(lines))
                 if key == classOf[IStackTraceProvider] =>
               new TastyLines.ShiftedStackTraceProvider(provider, lines, logger)
             case _ => value
           }
-          super.put(key, value0)
+          if (value0 == null) remove(key)
+          else super.put(key, value0)
         }
       }
-    providers.put(
-      classOf[IVirtualMachineManagerProvider],
-      new IVirtualMachineManagerProvider {
-        def getVirtualMachineManager: VirtualMachineManager = vmManager
-      }
-    )
+    // via put, so that the providers registered already get wrapped too
+    former.forEach((k, v) => providers.put(k, v))
+    providers.put(classOf[IVirtualMachineManagerProvider], vmManagerProvider)
     mapField.set(context, providers)
     registerFormatters(session)
     session.start()
-    val done = session.exitStatus.map(_ => session.close())
+    // closing the session even if its exit status failed
+    val done = session.exitStatus.transform { res =>
+      session.close()
+      res.map(_ => ())
+    }
     (() => session.close(), done)
   }
 

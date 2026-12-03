@@ -50,12 +50,16 @@ object DirectiveHook {
    * 3.5.8`), unless a hook is registered for their exact key, or for a longer prefix of it.
    */
   def find(hooks: Map[String, DirectiveHook], key: String): Option[DirectiveHook] =
-    hooks.get(key).orElse {
-      val parts = key.split('.')
-      (parts.length - 1 to 1 by -1)
-        .map(n => hooks.get(parts.take(n).mkString(".") + ".*"))
-        .collectFirst { case Some(hook) => hook }
-    }
+    // a directive key like `spark.*` is not a prefix, and only matches a hook registered for
+    // it as is
+    if (isPrefix(key)) None
+    else
+      hooks.get(key).orElse {
+        val parts = key.split("\\.", -1)
+        (parts.length - 1 to 1 by -1)
+          .map(n => hooks.get(parts.take(n).mkString(".") + ".*"))
+          .collectFirst { case Some(hook) => hook }
+      }
 
   /** Whether a key is a key prefix, like `spark.*` (see [[find]]) */
   def isPrefix(key: String): Boolean =
@@ -199,12 +203,21 @@ object DirectiveHook {
         case Some(currentScriptPath) =>
           values(directive).flatMap { inputs =>
             val maybeFiles = inputs.map { input =>
-              try {
-                val path = os.Path(input, currentScriptPath / os.up)
-                Right(if (path.last.endsWith(".sc")) path else path / os.up / (path.last + ".sc"))
-              } catch {
-                case NonFatal(e) => Left(s"Malformed script path '$input': ${e.getMessage}")
-              }
+              val lastSegment = input.split("[/\\\\]", -1).last
+              if (lastSegment.isEmpty || lastSegment == "." || lastSegment == "..")
+                Left(s"Malformed script path '$input': expected a path to a script")
+              else if (lastSegment == ".sc")
+                Left(s"Malformed script path '$input': empty script name")
+              else
+                try {
+                  val path = os.Path(input, currentScriptPath / os.up)
+                  Right(
+                    if (path.last.endsWith(".sc")) path
+                    else path / os.up / (path.last + ".sc")
+                  )
+                } catch {
+                  case NonFatal(e) => Left(s"Malformed script path '$input': ${e.getMessage}")
+                }
             }
             maybeFiles.collectFirst { case Left(err) => err } match {
               case Some(err) => Left(err)
@@ -218,18 +231,22 @@ object DirectiveHook {
                       missing.mkString(", ")
                   )
                 else
-                  Right(
-                    files.map { file =>
-                      ImportHook.SourceHook.result(
-                        source,
-                        currentScriptPath,
-                        file,
-                        file.last.stripSuffix(".sc"),
-                        exec = false,
-                        wrapperPath
-                      )
-                    }
-                  )
+                  try Right(
+                      files.map { file =>
+                        ImportHook.SourceHook.result(
+                          source,
+                          currentScriptPath,
+                          file,
+                          file.last.stripSuffix(".sc"),
+                          exec = false,
+                          wrapperPath
+                        )
+                      }
+                    )
+                  catch {
+                    // like scripts on another drive than the current one on Windows
+                    case NonFatal(e) => Left(s"Cannot load scripts: ${e.getMessage}")
+                  }
             }
           }
       }
@@ -240,7 +257,9 @@ object DirectiveHook {
         directory: os.Path,
         prefix: String
     ): (Int, Seq[String]) = {
-      val idx = prefix.lastIndexOf('/')
+      val idx =
+        if (scala.util.Properties.isWin) math.max(prefix.lastIndexOf('/'), prefix.lastIndexOf('\\'))
+        else prefix.lastIndexOf('/')
       val (dirPart, namePrefix) =
         if (idx < 0) ("", prefix)
         else (prefix.substring(0, idx + 1), prefix.substring(idx + 1))

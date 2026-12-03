@@ -67,18 +67,35 @@ final class InProcessDebugAdapter private (
     for (lines <- tastyLines)
       lines.update(classNames.toSeq, shift)
 
-  @volatile private var closeSession: () => Unit = () => ()
+  private val lock = new Object
+  // guarded by lock
+  private var closed = false
+  // guarded by lock
+  private var closeSession = Option.empty[() => Unit]
+
+  private def isClosed: Boolean = lock.synchronized(closed)
 
   def close(): Unit = {
-    try closeSession()
-    catch {
-      case NonFatal(e) =>
-        logger.warn(s"Error closing debug session: $e")
+    val closeSession0 = lock.synchronized {
+      if (closed) None
+      else {
+        closed = true
+        closeSession
+      }
     }
+    for (f <- closeSession0)
+      closeSessionQuietly(f)
     try serverSocket.close()
     catch { case _: java.io.IOException => }
     pool.shutdown()
   }
+
+  private def closeSessionQuietly(f: () => Unit): Unit =
+    try f()
+    catch {
+      case NonFatal(e) =>
+        logger.warn(s"Error closing debug session: $e")
+    }
 
   private[debugadapter] def run(
       debuggee: Debuggee,
@@ -106,23 +123,43 @@ final class InProcessDebugAdapter private (
       val socket = serverSocket.accept()
       serverSocket.close()
       val (close0, done) =
-        AmmoniteDebugSession.run(
-          socket,
-          debuggee,
-          resolver,
-          logger,
-          config,
-          vmManager,
-          tastyLines
-        )
-      closeSession = close0
+        try
+          AmmoniteDebugSession.run(
+            socket,
+            debuggee,
+            resolver,
+            logger,
+            config,
+            vmManager,
+            tastyLines
+          )
+        catch {
+          case NonFatal(e) =>
+            try socket.close()
+            catch { case _: java.io.IOException => }
+            throw e
+        }
+      val alreadyClosed = lock.synchronized {
+        if (!closed) closeSession = Some(close0)
+        closed
+      }
+      // if close() was called while we were starting the session, it couldn't close it
+      if (alreadyClosed)
+        closeSessionQuietly(close0)
       done.onComplete { res =>
         logger.debug(s"Debug session over ($res)")
         pool.shutdown()
       }
     }.failed.foreach { e =>
-      logger.error(s"Error starting debug session: $e")
-      logger.trace(e)
+      e match {
+        case _: java.net.SocketException if isClosed =>
+          // the server socket got closed while we were waiting for a connection
+          logger.debug(s"Debug adapter closed before a client connected")
+        case _ =>
+          logger.error(s"Error starting debug session: $e")
+          logger.trace(e)
+      }
+      pool.shutdown()
     }
   }
 }

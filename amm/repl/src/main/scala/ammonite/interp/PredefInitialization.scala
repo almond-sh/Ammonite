@@ -50,7 +50,8 @@ object PredefInitialization {
       storage: Storage,
       basePredefs: Seq[PredefInfo],
       customPredefs: Seq[PredefInfo],
-      processModule: (String, CodeSource, Boolean) => Res[Metadata],
+      // returns the metadata of the module, and the imports of its using directives
+      processModule: (String, CodeSource, Boolean) => Res[(Metadata, Imports)],
       addImports: Imports => Unit,
       watch: os.Path => Unit
   ): Res[_] = {
@@ -79,9 +80,12 @@ object PredefInitialization {
           predefInfo.hardcoded
         ) match {
           case Res.Skip => Res.Success(())
-          case Res.Success(processed) =>
-            addImports(processed.blockInfo.last.hookInfo.imports)
-            addImports(processed.blockInfo.last.finalImports)
+          case Res.Success((processed, directiveImports)) =>
+            addImports(directiveImports)
+            for (last <- processed.blockInfo.lastOption) {
+              addImports(last.hookInfo.imports)
+              addImports(last.finalImports)
+            }
             Res.Success(())
 
           case x => x.map(_ => ())

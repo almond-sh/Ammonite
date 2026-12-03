@@ -3,7 +3,7 @@ package ammonite.repl.debugger
 import java.io.{File, PrintStream}
 import java.util.concurrent.LinkedBlockingQueue
 
-import ammonite.debugger.{DebugAdapter, Jdwp, Logger, SessionDebugger}
+import ammonite.debugger.{DebugAdapter, Jdwp, Json, Logger, SessionDebugger}
 import ammonite.repl.api.DebuggerAPI
 import ammonite.runtime.{Frame, FrameOutputs}
 import ammonite.compiler.iface.Parser
@@ -27,6 +27,8 @@ import scala.util.control.NonFatal
  * The prompt runs in a thread of its own, while the main thread, that runs the code of
  * commands, is suspended by the debugger.
  *
+ * @param scalacOptions the options passed to the compiler, that the debug adapter passes to the
+ *                      expression compiler
  * @param readLine reads a line from the terminal, with a prompt and a history
  * @param latestWrapperName name of the wrapper class of the latest command that was compiled
  *                          (like `cmd4`), if any
@@ -38,6 +40,7 @@ final class ReplDebugger(
     scalaVersion: String,
     ammoniteVersion: String,
     repositories: () => Seq[coursierapi.Repository],
+    scalacOptions: () => Seq[String],
     initialClassLoader: ClassLoader,
     out: PrintStream,
     colors: Ref[Colors],
@@ -83,6 +86,7 @@ final class ReplDebugger(
     val classPath = DebugAdapter.classPath(ammoniteVersion, repositories())
     log.debug(s"Debug adapter class path: ${classPath.mkString(File.pathSeparator)}")
     val frames0 = frames()
+    adapterLayout = Some(layout(frames0))
     val sessionClassPath =
       (frames0.flatMap(_.classpath) ++ Classpath.classpath(initialClassLoader))
         .flatMap(u => Try(new File(u.toURI)).toOption)
@@ -105,6 +109,9 @@ final class ReplDebugger(
         "source-path" -> pathString(sourcePath),
         "modules" -> modules.mkString(File.pathSeparator),
         "scala.version" -> scalaVersion,
+        "scalac-options" -> scalacOptions().mkString("\n"),
+        // where the expression compiler gets fetched from
+        "repositories" -> repositories().flatMap(repositoryString).mkString("|"),
         "java.home" -> sys.props("java.home"),
         "verbose" -> Option(System.getenv("AMMONITE_DEBUG_ADAPTER_VERBOSE")).getOrElse("false")
       ),
@@ -112,6 +119,40 @@ final class ReplDebugger(
       log
     )
   }
+
+  /**
+   * The frames and class path the debug adapter was started with: it only reads them when it
+   * attaches, see [[restartIfOutdated]]
+   */
+  @volatile private var adapterLayout = Option.empty[Seq[(Int, Seq[String])]]
+
+  private def layout(frames0: Seq[Frame]): Seq[(Int, Seq[String])] =
+    frames0.map(f => (f.id, f.classpath.map(_.toExternalForm)))
+
+  /**
+   * Starts a new debug adapter if frames were created (like by `repl.sess.save()`) or JARs
+   * were added to the class path (like via `import $ivy` or `//> using dep`) since the current
+   * one started
+   *
+   * The debug adapter only reads them when it attaches, so it wouldn't find the sources of the
+   * classes of the new frames, nor be able to compile expressions using them or the new JARs
+   * otherwise. Breakpoints are kept. Only done when no thread is stopped, as restarting
+   * resumes them.
+   */
+  private def restartIfOutdated(): Unit =
+    if (
+      core.isStarted && core.stoppedThreads.isEmpty &&
+      adapterLayout.exists(_ != layout(frames()))
+    ) {
+      log.debug("Frames or class path changed, restarting the debug adapter")
+      try await(core.detach())
+      catch {
+        case NonFatal(e) =>
+          log.debug("Error disconnecting the debug adapter", e)
+      }
+      // core isn't started any more, so this starts a new adapter
+      startInBackground()
+    }
 
   // Breakpoints
 
@@ -270,7 +311,27 @@ final class ReplDebugger(
     "supportsVariableType" -> true
   )
 
-  private lazy val started: Future[Unit] =
+  // guarded by lock
+  private var started0 = Option.empty[Future[Unit]]
+
+  /**
+   * The start of the debugger: the one in progress, or the last one if it succeeded and the
+   * debug adapter is still there, or a new one (if starting failed earlier, or if the debug
+   * adapter went away since then)
+   */
+  private def started: Future[Unit] =
+    lock.synchronized {
+      started0 match {
+        case Some(f) if !f.isCompleted => f
+        case Some(f) if f.value.exists(_.isSuccess) && core.isStarted => f
+        case _ =>
+          val f = start()
+          started0 = Some(f)
+          f
+      }
+    }
+
+  private def start(): Future[Unit] =
     for {
       _ <- core.initialize(initializeArgs)
       resp <- core.attach()
@@ -337,8 +398,11 @@ final class ReplDebugger(
     // the code it wraps them in (the TASTy files keep the line numbers of the wrapped code)
     val lineShift = source.flatMap(_.wrapped).map(_.topWrapper.count(_ == '\n'))
     for (s <- source)
-      sourceCache(s.path.toString) = code.linesIterator.toVector
+      sourceCache.synchronized {
+        sourceCache(s.path.toString) = code.linesIterator.toVector
+      }
     running = true
+    restartIfOutdated()
     // the breakpoints of the command are only set if the debugger is started
     if (lock.synchronized(breakpoints0.nonEmpty))
       try ensureStarted()
@@ -364,28 +428,32 @@ final class ReplDebugger(
     }
   }
 
+  @volatile private var isShutdown = false
+
   private val consoleThread = new Thread("ammonite-debugger-console") {
     setDaemon(true)
     override def run(): Unit =
-      while (true) {
-        val event = stops.take()
-        try onStop(event)
-        catch {
-          case NonFatal(e) =>
-            printError(s"Debugger error: $e")
-            log.debug("Debugger error", e)
-            // don't leave the thread stopped
-            for (id <- threadId(event))
-              Try(await(core.continueThreads(Seq(id))))
+      try
+        while (!isShutdown) {
+          val event = stops.take()
+          try onStop(event)
+          catch {
+            case NonFatal(e) =>
+              printError(s"Debugger error: $e")
+              log.debug("Debugger error", e)
+              // don't leave the thread stopped
+              for (id <- threadId(event))
+                Try(await(core.continueThreads(Seq(id))))
+          }
         }
+      catch {
+        case _: InterruptedException if isShutdown =>
       }
   }
   consoleThread.start()
 
   private def threadId(event: ujson.Obj): Option[Long] =
-    event.value.get("body").flatMap(_.obj.get("threadId")).collect { case n: ujson.Num =>
-      n.num.toLong
-    }
+    Json.objField(event, "body").flatMap(Json.numField(_, "threadId")).map(_.toLong)
 
   private val history = mutable.ArrayBuffer.empty[String]
 
@@ -447,7 +515,6 @@ final class ReplDebugger(
     private var frames0: Vector[ujson.Obj] = fetchFrames()
     private var current = 0
     private var listFrom = Option.empty[Int]
-    private var lastCommand = ""
     private var done = false
 
     private def fetchFrames(): Vector[ujson.Obj] = {
@@ -455,9 +522,7 @@ final class ReplDebugger(
         core.stackTrace(ujson.Obj("threadId" -> threadId.toDouble, "levels" -> 1000))
       )
       for (msg <- errorMessage(resp)) throw new Exception(msg)
-      resp.value.get("body").flatMap(_.obj.get("stackFrames")).toVector.flatMap(_.arr).collect {
-        case o: ujson.Obj => o
-      }
+      Json.objField(resp, "body").toVector.flatMap(Json.objsField(_, "stackFrames"))
     }
 
     private def frame: Option[ujson.Obj] = frames0.lift(current)
@@ -637,28 +702,28 @@ final class ReplDebugger(
       for (f <- frame; frameId <- f.value.get("id")) {
         val resp = await(core.request("scopes", ujson.Obj("frameId" -> frameId)))
         for (msg <- errorMessage(resp)) throw new Exception(msg)
-        val scopes = resp.value.get("body").flatMap(_.obj.get("scopes")).toSeq.flatMap(_.arr)
+        val scopes = Json.objField(resp, "body").toSeq.flatMap(Json.objsField(_, "scopes"))
         val vars = scopes.flatMap { scope =>
-          scope.obj.get("variablesReference").map(_.num.toLong).filter(_ > 0).toSeq.flatMap {
+          Json.numField(scope, "variablesReference").map(_.toLong).filter(_ > 0).toSeq.flatMap {
             ref =>
               val resp0 =
                 await(core.request("variables", ujson.Obj("variablesReference" -> ref.toDouble)))
-              resp0.value.get("body").flatMap(_.obj.get("variables")).toSeq.flatMap(_.arr)
+              Json.objField(resp0, "body").toSeq.flatMap(Json.objsField(_, "variables"))
           }
         }
         // the instances of the wrapper classes of commands, that say nothing interesting
+        // (but not those of the classes defined in commands, like cmd3$Helper$Point)
         val vars0 = vars.filter { v =>
-          val name = v.obj.get("name").collect { case ujson.Str(s) => s }
-          val tpe = v.obj.get("type").collect { case ujson.Str(s) => s }.getOrElse("")
-          val wrapperType =
-            tpe.startsWith("cmd") && tpe.drop(3).takeWhile(_ != '$').forall(_.isDigit)
+          val name = Json.strField(v, "name")
+          val tpe = Json.strField(v, "type").getOrElse("").stripPrefix(pkgPrefix)
+          val wrapperType = wrapperTypeRegex.pattern.matcher(tpe).matches()
           !((name.contains("this") || name.contains("MODULE$")) && wrapperType)
         }
         if (vars0.isEmpty) printInfo("No locals.")
         for (v <- vars0) {
-          val name = v.obj.get("name").collect { case ujson.Str(s) => s }.getOrElse("?")
-          val value = v.obj.get("value").collect { case ujson.Str(s) => s }.getOrElse("")
-          val tpe = v.obj.get("type").collect { case ujson.Str(s) => s }
+          val name = Json.strField(v, "name").getOrElse("?")
+          val value = Json.strField(v, "value").getOrElse("")
+          val tpe = Json.strField(v, "type")
           val value0 = SessionDebugger.displayValue(value, tpe)
           printInfo(s"$name = ${colors().literal()(value0).render}")
         }
@@ -754,8 +819,26 @@ final class ReplDebugger(
     def clear(): Unit = clearBreakpoints()
   }
 
-  def shutdown(): Unit =
+  def shutdown(): Unit = {
+    isShutdown = true
+    consoleThread.interrupt()
+    // not keeping this instance around via DebuggerAPI
+    DebuggerAPI.setBeforeBreakpoint { () =>
+      System.err.println("breakpoint() called, but the debugger was shut down")
+    }
     core.shutdown()
+  }
+
+  private def pkgPrefix: String =
+    pkgName.mkString("", ".", ".")
+
+  /**
+   * The last command typed at the debugger prompt, that an empty line repeats, even after
+   * the thread stopped again (like to repeat `next`)
+   *
+   * Only accessed from the console thread.
+   */
+  private var lastCommand = ""
 
   private def frameLine(f: ujson.Obj): Option[Int] =
     f.value.get("line").collect { case n: ujson.Num => n.num.toInt }.filter(_ > 0)
@@ -786,6 +869,17 @@ final class ReplDebugger(
 }
 
 object ReplDebugger {
+
+  /** Types of the wrapper classes of commands, like `cmd3`, `cmd3$`, `cmd3$Helper` */
+  private val wrapperTypeRegex = """cmd\d+(?:\$|\$Helper|\.Helper)?""".r
+
+  /** A repository, the way the debug adapter expects it (that coursier can parse) */
+  private def repositoryString(repo: coursierapi.Repository): Option[String] =
+    repo match {
+      case m: coursierapi.MavenRepository => Some(m.getBase)
+      case i: coursierapi.IvyRepository => Some("ivy:" + i.getPattern)
+      case _ => None
+    }
 
   /** Whether REPL input is a debugger command, like `:break 3` */
   def isCommand(code: String): Boolean =
