@@ -4,7 +4,7 @@ import ammonite.{DualTestRepl, TestRepl}
 import ammonite.compiler.{CodeClassWrapper, DefaultCodeWrapper}
 import ammonite.compiler.iface.CodeWrapper
 import ammonite.directives.UsingDirective
-import ammonite.runtime.{DirectiveHook, ImportHook}
+import ammonite.runtime.{DirectiveHook, ImportHook, ScriptReader}
 import ammonite.util.{Imports, Name, Res}
 import ammonite.util.Util.CodeSource
 import utest._
@@ -319,6 +319,53 @@ object DirectiveTests extends TestSuite {
       // prefixes aren't offered as keys
       val keys = repl.interp.completeUsingDirective("//> using fo", 12).map(_._2)
       assert(keys == Some(Seq("foo.exact")))
+    }
+
+    test("scriptReaders") {
+      // reads .scx files, whose lines starting with '#' are comments
+      val reader: ScriptReader = new ScriptReader {
+        def read(path: os.Path) =
+          ScriptReader.Plain.read(path).map { code =>
+            code.linesIterator.map(l => if (l.startsWith("#")) "" else l).mkString("\n")
+          }
+      }
+      val dir = s"$hooksDir/readers"
+      def repl() = new TestRepl {
+        override def scriptReaders = ScriptReader.defaults :+ (".scx" -> reader)
+      }
+
+      test("directive") - repl().session(s"""
+        @ //> using script $dir/Commented.scx
+
+        @ Commented.otherCommentedValue
+        res0: Int = 42
+      """)
+
+      test("directiveNoExtension") - repl().session(s"""
+        @ //> using script $dir/Commented
+
+        @ Commented.otherCommentedValue
+        res0: Int = 42
+      """)
+
+      test("fileImport") - repl().session(s"""
+        @ import $$file.amm.src.test.resources.importHooks.readers.Commented
+
+        @ Commented.otherCommentedValue
+        res1: Int = 42
+      """)
+
+      // without a reader for them, .scx files aren't scripts
+      test("unknownExtension") - check.session(s"""
+        @ //> using script $dir/Commented.scx
+        error: (console):1:11: Script not found
+      """)
+
+      test("complete") {
+        val code = s"//> using script $dir/Com"
+        val res = repl().interp.completeUsingDirective(code, code.length)
+        assert(res == Some((code.length - "Com".length, Seq("Commented.scx"))))
+      }
     }
 
     test("malformedScriptPaths") {

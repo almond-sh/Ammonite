@@ -1,0 +1,4 @@
+# Commented.scx: lines starting with # are comments, that the test script reader drops
+val commentedValue = 41
+# another comment
+val otherCommentedValue = commentedValue + 1

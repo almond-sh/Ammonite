@@ -71,7 +71,27 @@ object ImportHook {
      */
     def checkScalacOptions(options: Seq[String]): Either[String, (Seq[String], Seq[String])] =
       Right((options, Nil))
+
+    /**
+     * The readers of the scripts that can be loaded, by file extension (see [[ScriptReader]])
+     *
+     * When a script is referred to without its extension, like with `import $file.foo`, the
+     * first extension with an existing file wins.
+     */
+    def scriptReaders: Seq[(String, ScriptReader)] = ScriptReader.defaults
   }
+
+  /** The extensions of the scripts that can be loaded, by order of preference */
+  def scriptExtensions(interp: InterpreterInterface): Seq[String] = {
+    val extensions = interp.scriptReaders.map(_._1)
+    if (extensions.isEmpty) Seq(ScriptReader.default._1) else extensions
+  }
+
+  /** The code of a script, read by the reader registered for its extension */
+  def readScript(interp: InterpreterInterface, path: os.Path): Either[String, String] =
+    ScriptReader.find(interp.scriptReaders, path)
+      .fold[ScriptReader](ScriptReader.Plain)(_._2)
+      .read(path)
 
   /**
    * The result of processing an [[ImportHook]]. Can be either a source-file
@@ -145,28 +165,38 @@ object ImportHook {
       source.path.map(os.Path(_)) match {
         case None => Left("Cannot resolve $file import in code without source")
         case Some(currentScriptPath) =>
+          val extensions = scriptExtensions(interp)
           val (relativeModules, files, missing) = resolveFiles(
             tree,
             currentScriptPath,
-            Seq(".sc")
+            extensions
           )
 
           files.foreach(interp.watch)
-          missing.foreach(x => interp.watch(x / os.up / (x.last + ".sc")))
+          for (x <- missing; ext <- extensions)
+            interp.watch(x / os.up / (x.last + ext))
           if (missing.nonEmpty) {
-            Left("Cannot resolve $file import: " + missing.map(s => s"$s.sc").mkString(", "))
-          } else {
-            Right(
-              for (((relativeModule, rename), filePath) <- relativeModules.zip(files))
-                yield SourceHook.result(
-                  source,
-                  currentScriptPath,
-                  filePath,
-                  rename.getOrElse(relativeModule.last),
-                  exec,
-                  wrapperPath
-                )
+            Left(
+              "Cannot resolve $file import: " +
+                missing.map(s => s"$s${extensions.head}").mkString(", ")
             )
+          } else {
+            val results =
+              for (((relativeModule, rename), filePath) <- relativeModules.zip(files))
+                yield readScript(interp, filePath).map { code =>
+                  SourceHook.result(
+                    source,
+                    currentScriptPath,
+                    filePath,
+                    rename.getOrElse(relativeModule.last),
+                    exec,
+                    wrapperPath,
+                    code
+                  )
+                }
+            results.collectFirst { case Left(err) => err }.toLeft(results.collect {
+              case Right(res) => res
+            })
           }
       }
 
@@ -179,6 +209,7 @@ object ImportHook {
      * The script at `filePath`, to be loaded from `source`, and brought in scope as `name`
      *
      * @param currentScriptPath path of `source`, that `filePath` is relative to
+     * @param code the code of the script (see [[readScript]])
      */
     def result(
         source: CodeSource,
@@ -186,7 +217,8 @@ object ImportHook {
         filePath: os.Path,
         name: String,
         exec: Boolean,
-        wrapperPath: Seq[Name]
+        wrapperPath: Seq[Name],
+        code: String
     ): Result.Source = {
 
       val (flexiblePkg, wrapper) = Util.pathToPackageWrapper(
@@ -211,7 +243,7 @@ object ImportHook {
       )
 
       Result.Source(
-        Util.normalizeNewlines(os.read(filePath)),
+        code,
         codeSrc,
         Imports(importData),
         exec

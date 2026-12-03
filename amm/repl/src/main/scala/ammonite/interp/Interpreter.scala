@@ -61,6 +61,7 @@ class Interpreter(
   def frameUsedEarlierDefinitions = headFrame.usedEarlierDefinitions
 
   def scalaVersion = compilerBuilder.scalaVersion
+  override def scriptReaders: Seq[(String, ScriptReader)] = parameters.scriptReaders
 
   override def checkScalacOptions(
       options: Seq[String]
@@ -1159,6 +1160,10 @@ object Interpreter {
    *   Hooks handling the using directives (`//> using …`) of commands and scripts, by
    *   directive key, or key prefix like `spark.*` (see [[DirectiveHook.find]]). If empty,
    *   directives are left alone (they're just comments for the compiler).
+   * @param scriptReaders
+   *   Readers of the scripts that `import $file`, `import $exec` and `//> using script` can
+   *   load, by file extension, by order of preference when extensions are omitted (see
+   *   [[ScriptReader]])
    * @param beforeRun
    *   Called right before the wrapper class of a REPL command is loaded and run, from the
    *   thread running it, with the name of that wrapper class (like `cmd3`) and the full names
@@ -1180,6 +1185,7 @@ object Interpreter {
       initialClassLoader: ClassLoader = null,
       importHooks: Map[Seq[String], ImportHook] = ImportHook.defaults,
       directiveHooks: Map[String, DirectiveHook] = DirectiveHook.defaults,
+      scriptReaders: Seq[(String, ScriptReader)] = ScriptReader.defaults,
       alreadyLoadedDependencies: Seq[Dependency] = Nil,
       classPathWhitelist: Set[Seq[String]] = Set.empty,
       wrapperNamePrefix: String = "cmd",
