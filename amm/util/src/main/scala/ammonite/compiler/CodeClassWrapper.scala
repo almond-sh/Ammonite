@@ -66,12 +66,28 @@ object ${indexedWrapperName.backticked}{
 
       val (reworkedImports, reqVals) = {
 
+        // The values referencing earlier wrappers are named after them, unless an import
+        // brings something in scope under that name, like the import of a script, brought in
+        // scope under the name of its wrapper. Such a value would hide that import (with a
+        // "permanently hidden" warning), and its script if it's a newer one with the same
+        // name (like a script that changed, loaded again with another wrapper).
+        val importedNames = imports.value.map(_.toName).toSet
+        def valName(name: Name): Name =
+          if (importedNames.contains(name))
+            Iterator.from(1)
+              .map(n => Name(s"${name.raw}$$$n"))
+              .find(!importedNames.contains(_))
+              .get
+          else
+            name
+
         val (l, reqVals0) = imports
           .value
           .map { data =>
             val prefix = Seq(Name("_root_")) ++ source.pkgName
             if (data.prefix.startsWith(prefix) && data.prefix.endsWith(wrapperPath)) {
-              val name = data.prefix.drop(prefix.length).dropRight(wrapperPath.length).last
+              val name =
+                valName(data.prefix.drop(prefix.length).dropRight(wrapperPath.length).last)
               (data.copy(prefix = Seq(name)), Seq(name -> data.prefix))
             } else
               (data, Nil)

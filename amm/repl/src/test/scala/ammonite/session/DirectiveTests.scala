@@ -62,6 +62,19 @@ object DirectiveTests extends TestSuite {
         }
       }
 
+      // With the class wrapper, the values referencing earlier wrappers are named after them,
+      // like the script wrapper here, also brought in scope under that name
+      test("importedDefinitions") {
+        for (repl <- check.repls) {
+          for (code <- Seq(s"//> using script $hooksDir/Basic.sc", "import Basic._")) {
+            run(repl, code)
+          }
+          val (_, _, res, warning, _, _) = run(repl, "Basic.basicValue + basicValue")
+          assert(!warning.contains("permanently hidden"))
+          assert(res.contains("62674"))
+        }
+      }
+
       test("notFound") - check.session(s"""
         @ //> using script $hooksDir/DoesNotExist.sc
         error: Script not found
