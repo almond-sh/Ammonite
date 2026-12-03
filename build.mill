@@ -475,7 +475,7 @@ object Deps {
   val bcprovJdk15on = mvn"org.bouncycastle:bcprov-jdk18on:1.82"
   // brings bsp4j, along with the Scala CLI BSP extensions (buildTarget/wrappedSources)
   // requires Java 17, like the BSP server of the REPL
-  val scalaCliBsp = mvn"org.virtuslab.scala-cli:scala-cli-bsp:1.18.0"
+  val scalaCliBsp = mvn"org.virtuslab.scala-cli:scala-cli-bsp:1.19.0"
   val cask = mvn"com.lihaoyi::cask:0.11.3"
   val classPathUtil = mvn"io.get-coursier::class-path-util:0.1.4"
   val coursierInterface = mvn"io.get-coursier:interface:1.0.31"
