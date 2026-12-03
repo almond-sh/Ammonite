@@ -1,7 +1,7 @@
 //| mill-version: 1.4.1
 //| mill-jvm-opts: ["-Xmx4g"]
 //| mvnDeps:
-//| - io.get-coursier:coursier-launcher_2.13:2.1.25-M19
+//| - io.get-coursier:coursier-launcher_2.13:2.1.27
 package build
 
 // imports
