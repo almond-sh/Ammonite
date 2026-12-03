@@ -288,19 +288,20 @@ class Interpreter(
               hardcoded = false
             )
           } yield {
+            val (metadata, directiveImports) = processed
+            val updatedImports = earlierVersionsImports(res.codeSource, metadata)
             // For $file imports, we do not propagate any imports from the imported scripted
             // to the enclosing session. Instead, the imported script wrapper object is
             // brought into scope and you're meant to use the methods defined on that.
             //
             // Only $exec imports merge the scope of the imported script into your enclosing
             // scope, but those are comparatively rare.
-            if (!res.exec) res.hookImports
-            else {
-              val (metadata, directiveImports) = processed
-              directiveImports ++
+            if (!res.exec) updatedImports ++ res.hookImports
+            else
+              updatedImports ++
+                directiveImports ++
                 metadata.blockInfo.lastOption.fold(Imports())(_.finalImports) ++
                 res.hookImports
-            }
           }
         case res: ImportHook.Result.ClassPath =>
           if (res.plugin) headFrame.addPluginClasspath(res.files.map(_.toNIO.toUri.toURL))
@@ -321,6 +322,59 @@ class Interpreter(
           Res.Success(Imports())
       }
     }
+
+  /**
+   * The current imports of things defined by earlier versions of a script, updated to point
+   * at the same things in its latest version
+   *
+   * Ammonite loads a script once, but users of the interpreter can load a script again under
+   * another wrapper name, like after it changed (see [[ImportHook.Result.Source]]). Things
+   * imported from the earlier version of the script (with `import script._`, say) should
+   * then come from the new one. Things that the new version doesn't define any more are left
+   * as is.
+   *
+   * @param codeSource the source of the script that just got loaded
+   * @param metadata the metadata of that script
+   */
+  private def earlierVersionsImports(
+      codeSource: CodeSource,
+      metadata: ScriptOutput.Metadata
+  ): Imports = {
+    def blockPrefixes(source: CodeSource, blockCount: Int): Seq[Seq[Name]] =
+      (1 to blockCount).map { idx =>
+        (source.pkgName :+ Interpreter.indexWrapperName(source.wrapperName, idx)) ++
+          scriptCodeWrapper.wrapperPath
+      }
+    def stripRoot(prefix: Seq[Name]): Seq[Name] =
+      if (prefix.headOption.contains(Name("_root_"))) prefix.tail else prefix
+
+    val earlierPrefixes = codeSource.path.toSeq.flatMap { path =>
+      alreadyLoadedFiles.toSeq.collect {
+        case (source, earlierMetadata) if source.path.contains(path) && source != codeSource =>
+          blockPrefixes(source, earlierMetadata.blockInfo.length)
+      }.flatten
+    }.toSet
+
+    if (earlierPrefixes.isEmpty) Imports()
+    else {
+      val newPrefixes = blockPrefixes(codeSource, metadata.blockInfo.length).toSet
+      // what the new version of the script defines, by name and import type
+      val newDefinitions = metadata.blockInfo.lastOption.toSeq
+        .flatMap(_.finalImports.value)
+        .filter(data => newPrefixes.contains(stripRoot(data.prefix)))
+        .map(data => (data.fromName, data.importType) -> data.prefix)
+        .toMap
+      Imports(
+        frameImports.value.flatMap { data =>
+          if (earlierPrefixes.contains(stripRoot(data.prefix)))
+            newDefinitions.get((data.fromName, data.importType))
+              .map(newPrefix => data.copy(prefix = newPrefix))
+          else
+            None
+        }
+      )
+    }
+  }
 
   /**
    * Position of something in `source`, as users would like to see it in messages (with a

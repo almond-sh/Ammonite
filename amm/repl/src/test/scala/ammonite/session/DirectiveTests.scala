@@ -1,8 +1,12 @@
 package ammonite.session
 
 import ammonite.{DualTestRepl, TestRepl}
-import ammonite.runtime.DirectiveHook
-import ammonite.util.Res
+import ammonite.compiler.{CodeClassWrapper, DefaultCodeWrapper}
+import ammonite.compiler.iface.CodeWrapper
+import ammonite.directives.UsingDirective
+import ammonite.runtime.{DirectiveHook, ImportHook}
+import ammonite.util.{Imports, Name, Res}
+import ammonite.util.Util.CodeSource
 import utest._
 
 object DirectiveTests extends TestSuite {
@@ -72,6 +76,85 @@ object DirectiveTests extends TestSuite {
           val (_, _, res, warning, _, _) = run(repl, "Basic.basicValue + basicValue")
           assert(!warning.contains("permanently hidden"))
           assert(res.contains("62674"))
+        }
+      }
+
+      // Like interpreter users that load scripts again once they changed do (Almond does),
+      // giving their wrapper a new name from the second time on
+      test("reloaded") {
+        val dir = os.temp.dir(prefix = "amm-directive-tests")
+        val script = dir / "Reloaded.sc"
+        def reloadingHook(): DirectiveHook = new DirectiveHook {
+          var loads = 0
+          def handle(
+              source: CodeSource,
+              directive: UsingDirective,
+              interp: ImportHook.InterpreterInterface,
+              wrapperPath: Seq[Name]
+          ) =
+            DirectiveHook.Scripts.handle(source, directive, interp, wrapperPath).map(_.map {
+              case res: ImportHook.Result.Source if { loads += 1; loads == 1 } => res
+              case res: ImportHook.Result.Source =>
+                val version = loads - 1
+                val wrapperName = res.codeSource.wrapperName
+                val newWrapperName = Name(s"${wrapperName.raw}$$v$version")
+                val wrapperIdx =
+                  res.codeSource.pkgRoot.length + res.codeSource.flexiblePkgName.length
+                res.copy(
+                  codeSource = res.codeSource.copy(wrapperName = newWrapperName),
+                  // the wrapper is in the prefix of the import with the class wrapper
+                  // (`import ammonite.$sess.Reloaded.{instance => Reloaded}`), it is the
+                  // imported name with the object one (`import ammonite.$sess.Reloaded`)
+                  hookImports = Imports(res.hookImports.value.map { data =>
+                    if (data.prefix.lift(wrapperIdx).contains(wrapperName))
+                      data.copy(prefix = data.prefix.updated(wrapperIdx, newWrapperName))
+                    else if (data.prefix.length == wrapperIdx && data.fromName == wrapperName)
+                      data.copy(fromName = newWrapperName)
+                    else data
+                  })
+                )
+              case other => other
+            })
+        }
+        val repls = Seq[CodeWrapper](DefaultCodeWrapper, CodeClassWrapper).map { wrapper =>
+          new TestRepl {
+            override def codeWrapper = wrapper
+            override lazy val directiveHooks =
+              DirectiveHook.defaults + ("script" -> reloadingHook())
+          }
+        }
+        for (repl <- repls) {
+          def runCheck(code: String): String = {
+            val (_, out, res, warning, error, info) = run(repl, code)
+            assert(!(out + res + warning + error + info).contains("permanently hidden"))
+            out + res
+          }
+
+          os.write.over(script, "val reloadedValue = 1\nval removedValue = 3\n")
+          runCheck(s"//> using script $script")
+          runCheck("import Reloaded._")
+          val first = runCheck("reloadedValue")
+          assert(first.contains("= 1"))
+
+          // reloaded on its own: things imported from the earlier version come from the new one
+          os.write.over(script, "val reloadedValue = 2\n")
+          runCheck(s"//> using script $script")
+          val second = runCheck("reloadedValue")
+          assert(second.contains("= 2"))
+          // not in the new version any more, still around
+          val removed = runCheck("removedValue")
+          assert(removed.contains("= 3"))
+
+          // reloaded and imported again in the same command
+          os.write.over(script, "val reloadedValue = 4\n")
+          val third = runCheck(
+            s"""//> using script $script
+               |import Reloaded._
+               |reloadedValue""".stripMargin
+          )
+          assert(third.contains("= 4"))
+          val fourth = runCheck("Reloaded.reloadedValue + reloadedValue")
+          assert(fourth.contains("= 8"))
         }
       }
 
