@@ -41,7 +41,7 @@ val scala2_12Versions = 8.to(21)
 val scala2_13Versions = 3.to(18)
   .map(v => s"2.13.$v")
 
-val scala3Lts = "3.3.8"
+val scala3Lts = "3.3.9"
 // The Scala 3 LTS series that follows the 3.3.x one
 val scala3NextLts = "3.9.0"
 val scala3Latest = "3.10.1"
