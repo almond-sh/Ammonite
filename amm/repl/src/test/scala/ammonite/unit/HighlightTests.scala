@@ -28,9 +28,15 @@ object HighlightTests extends TestSuite {
   }
   val isScala2 = scalaVersion.startsWith("2.")
   val isScala3_01 = scalaVersion.startsWith("3.0.") || scalaVersion.startsWith("3.1.")
-  val isScala3_10Plus = !isScala2 && {
-    val Array(_, minor) = scalaVersion.split('.').take(2)
-    minor.toInt >= 10
+  /**
+   * Whether the Scala 3 scanner recovers from single-line literals left unclosed as if
+   * the line ended there - since 3.10.0, and since 3.3.9 in the LTS series
+   * (https://github.com/scala/scala3/pull/26763)
+   */
+  val recoversFromOpenStrings = !isScala2 && {
+    import coursier.version.Version
+    val v = Version(scalaVersion)
+    v >= Version("3.10.0") || (scalaVersion.startsWith("3.3.") && v >= Version("3.3.9"))
   }
   val tests = Tests {
     println("HighlightTests")
@@ -100,11 +106,11 @@ object HighlightTests extends TestSuite {
         )
         // Scala 2 gives up highlighting at a single-line literal left unclosed on
         // a line that isn't the last one, Scala 3 resumes on the next line (fully
-        // since 3.10, whose scanner recovers as if the line ended there)
+        // since its scanner recovers as if the line ended there)
         test("nextLine") - {
           val expected =
             if (isScala2) "<Y|val> x = \"a\nval y = 2"
-            else if (isScala3_10Plus) "<Y|val> x = <G|\"a>\n<Y|val> y = <G|2>"
+            else if (recoversFromOpenStrings) "<Y|val> x = <G|\"a>\n<Y|val> y = <G|2>"
             else "<Y|val> x = <G|\"a>\nval y = <G|2>"
           check("val x = \"a\nval y = 2", expected)
         }
