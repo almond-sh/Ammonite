@@ -1,6 +1,7 @@
 package ammonite.session
 
 import ammonite.{DualTestRepl, TestUtils}
+import ammonite.util.{Evaluated, Imports, Res}
 import utest._
 
 import java.io.File
@@ -311,6 +312,87 @@ object BuiltinTests extends TestSuite {
       check.session("""
         @ val count = Hooks.count
         count: Int = 11
+      """)
+    }
+
+    test("executeHooks") {
+      check.session("""
+        @ object Magics { @volatile var shouted = List.empty[String] }
+        defined object Magics
+
+        @ def body(code: String) = code.linesIterator.drop(1).mkString(" ").trim
+        defined function body
+
+        @ interp.addExecuteHook(
+        @   "shout",
+        @   code =>
+        @     if (code.startsWith("%%shout")) {
+        @       Magics.shouted = Magics.shouted :+ body(code).toUpperCase
+        @       None
+        @     }
+        @     else Some(code)
+        @ )
+        res2: Boolean = true
+
+        @ interp.addExecuteHook(
+        @   "double",
+        @   code =>
+        @     if (code.startsWith("%%double")) Some(s"val doubled = ${body(code).toInt * 2}")
+        @     else Some(code)
+        @ )
+        res3: Boolean = true
+
+        @ interp.addExecuteHook("double", code => Some(code))
+        res4: Boolean = false
+
+        @ interp.addExecuteHook("failing", code => if (code.startsWith("%%fail")) sys.error("failing hook") else Some(code))
+        res5: Boolean = true
+
+        @ interp.addExecuteHook("other", code => Some(code))
+        res6: Boolean = true
+
+        @ interp.removeExecuteHook("other")
+        res7: Boolean = true
+
+        @ interp.removeExecuteHook("other")
+        res8: Boolean = false
+
+        @ val names = interp.executeHooks().map(_._1)
+        names: Seq[String] = List("shout", "double", "failing")
+      """)
+
+      def run(code: String) =
+        for (repl <- check.repls) yield repl.run(code, repl.currentLine)._1
+
+      // handled by a hook, nothing gets compiled
+      for (res <- run("%%shout\nhello\nthere\n"))
+        assert(res == Res.Success(Evaluated(Nil, Imports())))
+      check.session("""
+        @ val shouted = Magics.shouted
+        shouted: List[String] = List("HELLO THERE")
+      """)
+
+      // rewritten into Scala code by a hook
+      for (res <- run("%%double\n21\n"))
+        assert(res.isInstanceOf[Res.Success[_]])
+      check.session("""
+        @ val quadrupled = doubled * 2
+        quadrupled: Int = 84
+      """)
+
+      for (res <- run("%%fail\n"))
+        res match {
+          case Res.Exception(e, _) => assert(e.getMessage == "failing hook")
+          case _ => assert(false)
+        }
+
+      for (res <- run("%%unknown foo\nbar\n"))
+        assert(res == Res.Failure("Unknown cell magic: %%unknown"))
+
+      // Scala code goes through the hooks unchanged
+      check.session("""
+        @ val n = 2
+        n: Int = 2
       """)
     }
 

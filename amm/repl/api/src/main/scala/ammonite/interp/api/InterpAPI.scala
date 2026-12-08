@@ -98,6 +98,47 @@ trait InterpAPI {
    */
   def postInterruptHooks(): Seq[(String, () => Unit)]
 
+  /**
+   * Adds a hook, called with the code of each REPL command before it gets compiled
+   *
+   * Hooks let libraries handle commands that aren't Scala code. The REPL accepts commands
+   * starting with a cell magic line, like `%%python`, that end with a blank line, and leaves
+   * them to execute hooks: one of them has to handle such commands, else they fail with an
+   * "unknown cell magic" error.
+   *
+   * A hook returns the code to run in place of the one it's passed: unchanged if the hook
+   * isn't concerned by it, or rewritten into Scala code. It returns `None` if it ran the
+   * command itself, in which case the hooks after it aren't called, and nothing gets
+   * compiled. Hooks are called in the order they were added, each one with the code the
+   * previous one returned. They're called from the thread running user code, and the
+   * exceptions they throw are reported like the ones of user code.
+   *
+   * @param name
+   *   name to identify the hook (see `removeExecuteHook`)
+   * @param hook
+   *   the hook to add
+   * @return
+   *   true if the hook was freshly added, false if a hook with the same name was
+   *   already added before this call (in which case `hook` isn't added)
+   */
+  def addExecuteHook(name: String, hook: String => Option[String]): Boolean
+
+  /**
+   * Removes a hook added with `addExecuteHook`
+   *
+   * @param name
+   *   name that identifies the hook (see `addExecuteHook`)
+   * @return
+   *   true if the hook was removed, false if it wasn't found in the current hook list
+   */
+  def removeExecuteHook(name: String): Boolean
+
+  /**
+   * The hooks called with the code of REPL commands, along with their names, in the order
+   * they're called (see `addExecuteHook`)
+   */
+  def executeHooks(): Seq[(String, String => Option[String])]
+
   implicit def scalaVersion: ScalaVersion
 
   /**

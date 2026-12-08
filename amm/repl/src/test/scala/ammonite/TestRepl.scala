@@ -394,12 +394,14 @@ class TestRepl(
           Evaluated(Nil, Imports())
         }
       else {
-        val splitted = ammonite.compiler.Parsers.split(input) match {
+        // like the parser of the REPL front-ends
+        val parser0 = new ammonite.interp.CellMagics.CellMagicParser(parser)
+        val splitted = parser0.split(input) match {
           case None => sys.error(s"No result when splitting input '$input'")
           case Some(Left(error)) => sys.error(s"Error when splitting input '$input': $error")
           case Some(Right(stmts)) => stmts
         }
-        val processed = interp.processLine(
+        val processed = interp.processCommand(
           input,
           splitted,
           index,

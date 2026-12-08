@@ -206,6 +206,99 @@ class Interpreter(
           onError(e)
       }
 
+  // added to from user code, and read from the thread running REPL commands
+  private val executeHooks0 = new mutable.ListBuffer[(String, String => Option[String])]
+
+  /** See [[InterpAPI.addExecuteHook]] */
+  def addExecuteHook(name: String, hook: String => Option[String]): Boolean =
+    executeHooks0.synchronized {
+      !executeHooks0.exists(_._1 == name) && {
+        executeHooks0.append((name, hook))
+        true
+      }
+    }
+
+  /** See [[InterpAPI.removeExecuteHook]] */
+  def removeExecuteHook(name: String): Boolean =
+    executeHooks0.synchronized {
+      val idx = executeHooks0.indexWhere(_._1 == name)
+      idx >= 0 && {
+        executeHooks0.remove(idx)
+        true
+      }
+    }
+
+  /** See [[InterpAPI.executeHooks]] */
+  def executeHooks(): Seq[(String, String => Option[String])] =
+    executeHooks0.synchronized(executeHooks0.toList)
+
+  /**
+   * Runs the execute hooks on the code of a REPL command (see [[addExecuteHook]])
+   *
+   * @return
+   *   the code to compile and run, or `None` if a hook ran the command itself. Fails if a hook
+   *   throws, or if a cell magic command is left once all the hooks ran, as no hook handled it.
+   */
+  def runExecuteHooks(code: String): Res[Option[String]] = {
+    @tailrec
+    def helper(code: String, hooks: List[String => Option[String]]): Option[String] =
+      hooks match {
+        case Nil => Some(code)
+        case hook :: rest =>
+          hook(code) match {
+            case None => None
+            case Some(code0) => helper(code0, rest)
+          }
+      }
+    for {
+      _ <- Catching {
+        case Ex(e: ThreadDeath) => Evaluator.interrupted(e)
+        case e => Res.Exception(e, "")
+      }
+      codeOpt <- Res.Success(helper(code, executeHooks().map(_._2).toList))
+      _ <- codeOpt.flatMap(CellMagics.name) match {
+        case Some(name) => Res.Failure(s"Unknown cell magic: %%$name")
+        case None => Res.Success(())
+      }
+    } yield codeOpt
+  }
+
+  /**
+   * Processes a REPL command: runs the execute hooks on it, then compiles and runs the code
+   * they leave of it, if any
+   *
+   * @param stmts
+   *   the statements of `code`, used if the hooks leave it unchanged
+   */
+  def processCommand(
+      code: String,
+      stmts: Seq[String],
+      currentLine: Int,
+      silent: Boolean = false,
+      incrementLine: () => Unit
+  ): Res[Evaluated] =
+    runExecuteHooks(code).flatMap {
+      case None =>
+        Res.Success(Evaluated(Nil, Imports()))
+      case Some(code0) if code0.startsWith("package ") =>
+        processRawSource(code0, s"source-$currentLine.scala").map { _ =>
+          incrementLine()
+          Evaluated(Nil, Imports())
+        }
+      case Some(code0) =>
+        val stmtsRes =
+          if (code0 == code) Res.Success(stmts)
+          else
+            parser().split(code0, ignoreIncomplete = false) match {
+              case None => Res.Failure("Incomplete code returned by an execute hook")
+              case Some(Left(err)) => Res.Failure(err)
+              case Some(Right(stmts0)) => Res.Success(stmts0)
+            }
+        stmtsRes.flatMap { stmts0 =>
+          processLine(code0, stmts0, currentLine, silent, incrementLine)
+        }
+    }
+
   private def reportPostInterruptHookError(e: Throwable): Unit =
     printer.error(
       "Caught exception while running post-interrupt hook: " +
@@ -1325,6 +1418,12 @@ class Interpreter(
       interp.removePostInterruptHook(name)
     def postInterruptHooks() =
       interp.postInterruptHooks()
+    def addExecuteHook(name: String, hook: String => Option[String]) =
+      interp.addExecuteHook(name, hook)
+    def removeExecuteHook(name: String) =
+      interp.removeExecuteHook(name)
+    def executeHooks() =
+      interp.executeHooks()
 
     def usedEarlierDefinitions = frameUsedEarlierDefinitions
 
