@@ -286,7 +286,8 @@ class Repl(
       // than the stack trace of *the mainThread*
       lastException = new ThreadDeath()
       lastException.setStackTrace(Repl.truncateStackTrace(interp.mainThread.getStackTrace))
-      interp.mainThread.stop()
+      try Repl.stopThread(interp.mainThread)
+      finally interp.runPostInterruptHooks()
     }
     (code, stmts) <- frontEnd().action(
       input,
@@ -331,6 +332,10 @@ class Repl(
       .foreach(printer.outStream.println)
     @tailrec def loop(): Any = {
       val actionResult = action()
+      // If the code we ran was interrupted with Thread.interrupt (see Repl.stopThread),
+      // and didn't check for it, the interrupt flag of the thread is still set. We clear it,
+      // so that it doesn't break what runs next on this thread.
+      Thread.interrupted()
       Repl.handleOutput(interp, actionResult)
       Repl.handleRes(
         actionResult,
@@ -354,6 +359,18 @@ class Repl(
 }
 
 object Repl {
+
+  /**
+   * Stops a thread with `Thread.stop`, or with `Thread.interrupt` on JDKs where
+   * `Thread.stop` isn't supported anymore (Java >= 20)
+   */
+  def stopThread(thread: Thread): Unit =
+    try thread.stop()
+    catch {
+      case _: UnsupportedOperationException =>
+        thread.interrupt()
+    }
+
   def handleOutput(interp: Interpreter, res: Res[Evaluated]): Unit = {
     res match {
       case Res.Skip => // do nothing
