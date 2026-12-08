@@ -62,6 +62,17 @@ trait InterpAPI {
    */
   val beforeExitHooks: mutable.Buffer[Any => Any]
 
+  /**
+   * Functions that will be called right after the code being run is interrupted,
+   * like when pressing Ctrl-C in the REPL
+   *
+   * These are called from a thread other than the one running user code, and are
+   * meant to stop things that interrupting that thread doesn't stop, like jobs running
+   * on a cluster that the interrupted code was waiting for. Exceptions they throw
+   * are caught and reported.
+   */
+  val postInterruptHooks: mutable.Buffer[() => Unit]
+
   implicit def scalaVersion: ScalaVersion
 
   /**

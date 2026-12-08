@@ -165,6 +165,38 @@ class Interpreter(
 
   val beforeExitHooks = mutable.Buffer.empty[Any => Any]
 
+  // added to from user code, and iterated on from the thread handling interruptions
+  val postInterruptHooks: mutable.Buffer[() => Unit] = {
+    import scala.collection.JavaConverters._
+    new java.util.concurrent.CopyOnWriteArrayList[() => Unit].asScala
+  }
+
+  /**
+   * Runs [[postInterruptHooks]]
+   *
+   * Exceptions thrown by hooks are passed to `onError` rather than thrown, so that a
+   * failing hook doesn't prevent the others from running. By default, they're printed
+   * as errors.
+   */
+  def runPostInterruptHooks(onError: Throwable => Unit = reportPostInterruptHookError): Unit =
+    for (hook <- postInterruptHooks.toList)
+      try hook()
+      catch {
+        case scala.util.control.NonFatal(e) =>
+          onError(e)
+      }
+
+  private def reportPostInterruptHookError(e: Throwable): Unit =
+    printer.error(
+      "Caught exception while running post-interrupt hook: " +
+        ammonite.repl.Repl.showException(
+          e,
+          fansi.Attrs.Empty,
+          fansi.Attrs.Empty,
+          fansi.Attrs.Empty
+        )
+    )
+
   def compilationCount = compilerManager.compilationCount
 
   private val dependencyLoader = new DependencyLoader(
@@ -1221,6 +1253,7 @@ class Interpreter(
     def watchValue[T](v: => T): T = { interp.watchValue(v); v }
 
     val beforeExitHooks = interp.beforeExitHooks
+    val postInterruptHooks = interp.postInterruptHooks
 
     def usedEarlierDefinitions = frameUsedEarlierDefinitions
 

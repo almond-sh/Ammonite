@@ -270,6 +270,32 @@ object BuiltinTests extends TestSuite {
         "Disabled in Scala 3"
     }
 
+    test("postInterruptHooks") {
+      check.session("""
+        @ object Hooks { @volatile var count = 0 }
+        defined object Hooks
+
+        @ interp.postInterruptHooks += (() => Hooks.count += 1)
+
+        @ interp.postInterruptHooks += (() => sys.error("failing hook"))
+
+        @ interp.postInterruptHooks += (() => Hooks.count += 10)
+      """)
+
+      // what Ctrl-C does in the REPL, once it stopped the thread running user code
+      for (interp <- check.interps) {
+        val errors = new java.util.concurrent.ConcurrentLinkedQueue[Throwable]
+        interp.runPostInterruptHooks(errors.add(_))
+        // a failing hook doesn't prevent the next ones from running
+        assert(errors.asScala.map(_.getMessage).toList == List("failing hook"))
+      }
+
+      check.session("""
+        @ val count = Hooks.count
+        count: Int = 11
+      """)
+    }
+
     test("saveLoad") {
       check.session(
         s"""
