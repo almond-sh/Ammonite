@@ -265,6 +265,147 @@ object DirectiveTests extends TestSuite {
       res0: Boolean = true
     """)
 
+    test("testDep") - check.session(s"""
+      @ //> using test.dep com.lihaoyi::scalatags:0.12.0
+      warning: (console):1:11: there is no separate test scope, the dependencies of '//> using test.dep' are added to the main one
+
+      @ import scalatags.Text.all._
+
+      @ div("Hello").render
+      res1: String = "<div>Hello</div>"
+    """)
+
+    // like the toolkit directives of the Scala 3 REPL and Scala CLI
+    test("toolkitDependencies") {
+      import DirectiveHook.Toolkit.dependencies
+      def scala(v: String) =
+        Some(Seq(s"org.scala-lang::toolkit:$v", s"org.scala-lang::toolkit-test:$v"))
+      def typelevel(v: String) =
+        Some(Seq(s"org.typelevel::toolkit:$v", s"org.typelevel::toolkit-test:$v"))
+      assert(dependencies("0.9.1") == scala("0.9.1"))
+      assert(dependencies("default") == scala("0.9.2"))
+      assert(dependencies("latest") == scala("latest.release"))
+      assert(dependencies("scala:0.9.1") == scala("0.9.1"))
+      assert(dependencies("org.scala-lang:default") == scala("0.9.2"))
+      assert(dependencies("typelevel:default") == typelevel("0.2.0"))
+      assert(dependencies("org.typelevel:0.1.30") == typelevel("0.1.30"))
+      assert(
+        dependencies("com.example:1.0") ==
+          Some(Seq("com.example::toolkit:1.0", "com.example::toolkit-test:1.0"))
+      )
+      for (malformed <- Seq("", "typelevel", "scala", ":1.0", "scala:", "a:b:c"))
+        assert(dependencies(malformed).isEmpty)
+    }
+
+    test("toolkit") {
+      // brings sttp (in the toolkit) and munit (in its test module), that Ammonite doesn't
+      // depend on; the toolkit isn't published for Scala 2.12
+      test("basic") {
+        if (check.scalaBinaryVersion != "2.12")
+          check.session(s"""
+            @ import sttp.client4.quickRequest
+            error: ${check.notFound("sttp")}
+
+            @ //> using toolkit 0.9.2
+
+            @ import sttp.client4.quickRequest
+
+            @ import munit.FunSuite
+          """)
+      }
+
+      test("malformed") - check.session("""
+        @ //> using toolkit typelevel
+        error: (console):1:11: Malformed toolkit 'typelevel'
+      """)
+
+      test("several") - check.session("""
+        @ //> using toolkit 0.9.1 0.9.2
+        error: (console):1:11: Expected a single toolkit after '//> using toolkit'
+      """)
+    }
+
+    /** `path`, written so that it can be a using directive value on all OSes */
+    def directivePath(path: os.Path): String =
+      path.toString.replace("\\", "/")
+
+    test("jar") {
+      // a JAR with hello.Hello in it
+      val dir = os.temp.dir(prefix = "amm-directive-tests")
+      val classes = dir / "classes"
+      os.makeDir.all(classes)
+      val javac = javax.tools.ToolProvider.getSystemJavaCompiler
+      val javaSrc =
+        os.pwd / "amm" / "src" / "test" / "resources" / "loadable" / "hello" / "Hello.java"
+      val exitCode = javac.run(null, null, null, "-d", classes.toString, javaSrc.toString)
+      assert(exitCode == 0)
+      val jar = dir / "hello.jar"
+      val jos = new java.util.jar.JarOutputStream(os.write.outputStream(jar))
+      try {
+        jos.putNextEntry(new java.util.jar.JarEntry("hello/Hello.class"))
+        jos.write(os.read.bytes(classes / "hello" / "Hello.class"))
+        jos.closeEntry()
+      } finally jos.close()
+
+      test("basic") - check.session(s"""
+        @ //> using jar ${directivePath(jar)}
+
+        @ hello.Hello.hello()
+        res0: String = "Hello!"
+      """)
+
+      test("classDirectory") - check.session(s"""
+        @ //> using jars ${directivePath(classes)}
+
+        @ hello.Hello.hello()
+        res0: String = "Hello!"
+      """)
+
+      test("notFound") - check.session(s"""
+        @ //> using jar ${directivePath(dir / "nope.jar")}
+        error: (console):1:11: JAR not found:
+      """)
+    }
+
+    test("resourceDir") {
+      val dir = os.temp.dir(prefix = "amm-directive-tests")
+      os.write(
+        dir / "resources" / "amm-directive-resource.txt",
+        "from a directory",
+        createFolders = true
+      )
+      os.write(dir / "amm-directive-file-resource.txt", "from a file")
+      def read(name: String) =
+        s"""scala.io.Source.fromInputStream(getClass.getClassLoader.getResourceAsStream("$name")).mkString"""
+
+      test("directory") - check.session(s"""
+        @ //> using resourceDir ${directivePath(dir / "resources")}
+
+        @ ${read("amm-directive-resource.txt")}
+        res0: String = "from a directory"
+      """)
+
+      test("file") - check.session(s"""
+        @ //> using resource ${directivePath(dir / "amm-directive-file-resource.txt")}
+
+        @ ${read("amm-directive-file-resource.txt")}
+        res0: String = "from a file"
+      """)
+
+      test("test") - check.session(s"""
+        @ //> using test.resourceDir ${directivePath(dir / "resources")}
+        warning: (console):1:11: there is no separate test scope, the resources of '//> using test.resourceDir' are added to the main one
+
+        @ ${read("amm-directive-resource.txt")}
+        res0: String = "from a directory"
+      """)
+
+      test("notFound") - check.session(s"""
+        @ //> using resourceDir ${directivePath(dir / "nope")}
+        error: (console):1:11: Resource not found:
+      """)
+    }
+
     test("option") - check.session("""
       @ //> using options -language:dynamics -language:reflectiveCalls
 
@@ -451,6 +592,16 @@ object DirectiveTests extends TestSuite {
       test("scriptDirectory") {
         val res = complete("//> using script amm/src/test/res|")
         assert(res == Some(("//> using script amm/src/test/".length, Seq("resources/"))))
+      }
+
+      test("newKeys") {
+        assert(complete("//> using toolk|") == Some((10, Seq("toolkit"))))
+        assert(complete("//> using test.tool|") == Some((10, Seq("test.toolkit"))))
+      }
+
+      test("jar") {
+        val res = complete("//> using jar amm/src/test/res|")
+        assert(res == Some(("//> using jar amm/src/test/".length, Seq("resources/"))))
       }
 
       test("dependencyVersions") {
