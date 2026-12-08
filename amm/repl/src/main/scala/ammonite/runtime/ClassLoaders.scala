@@ -49,8 +49,12 @@ class Frame(
 
   /** Compiler plugin JARs added to this frame or its parents */
   def pluginClasspath: Seq[java.net.URL] = pluginClasspath0
-  def usedEarlierDefinitions = usedEarlierDefinitions0
-  def addImports(additional: Imports) = {
+  def usedEarlierDefinitions: Seq[String] =
+    Option(Frame.usedEarlierDefinitionsOverride.get()).getOrElse(usedEarlierDefinitions0)
+  // Lines can be run concurrently from several threads (see Evaluator.runLine), and their imports
+  // are added once they ran, possibly concurrently. Class path changes are made with the
+  // interpreter lock held.
+  def addImports(additional: Imports) = synchronized {
     if (!frozen0)
       imports0 = imports0 ++ additional
   }
@@ -83,7 +87,7 @@ class Frame(
   def usedEarlierDefinitions_=(usedEarlierDefinitions: Seq[String]): Unit =
     usedEarlierDefinitions0 = usedEarlierDefinitions
   def hooks: Seq[ammonite.util.Frame.Hook] = hooks0
-  def addHook(hook: ammonite.util.Frame.Hook): Unit = {
+  def addHook(hook: ammonite.util.Frame.Hook): Unit = synchronized {
     hooks0 = hooks0 :+ hook
   }
 
@@ -97,6 +101,22 @@ class Frame(
     }
 }
 object Frame {
+
+  /**
+   * usedEarlierDefinitions of the line being run on the current thread, if any.
+   *
+   * Lines can be run concurrently from several threads (see [[Evaluator.runLine]]), so the
+   * usedEarlierDefinitions of the frame may be those of another line.
+   */
+  private val usedEarlierDefinitionsOverride = new ThreadLocal[Seq[String]]
+
+  def withUsedEarlierDefinitions[T](usedEarlierDefinitions: Seq[String])(f: => T): T = {
+    val former = usedEarlierDefinitionsOverride.get()
+    usedEarlierDefinitionsOverride.set(usedEarlierDefinitions)
+    try f
+    finally usedEarlierDefinitionsOverride.set(former)
+  }
+
   def createInitial(baseClassLoader: ClassLoader = Thread.currentThread().getContextClassLoader) = {
 
     // *Try* to load the JVM source files and make them available as resources,
@@ -246,7 +266,9 @@ class SpecialClassLoader(
    * Files which have been compiled, stored so that our special
    * classloader can get at them.
    */
-  val newFileDict = mutable.Map.empty[String, Array[Byte]]
+  // concurrent, as classes can be loaded from several threads while new ones are added
+  val newFileDict: mutable.Map[String, Array[Byte]] =
+    scala.collection.concurrent.TrieMap.empty[String, Array[Byte]]
   def addClassFile(name: String, bytes: Array[Byte]) = {
     // the 64 first bits of an MD5 hash of the byte code (not bytes.sum, a Byte with only 256
     // possible values, that let byte code changes go unnoticed in cache keys)

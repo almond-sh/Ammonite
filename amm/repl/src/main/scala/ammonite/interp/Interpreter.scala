@@ -693,7 +693,25 @@ class Interpreter(
       currentLine: Int,
       silent: Boolean = false,
       incrementLine: () => Unit
-  ): Res[Evaluated] = synchronized {
+  ): Res[Evaluated] = {
+    // Compiling and loading the line's classes happens with the lock held, but running the
+    // line doesn't, so that lines can be run concurrently from several threads (like the cells
+    // of the subshells of Jupyter kernels), and that the code running lines can compile things
+    // in the meantime. The imports of a line are only added to the frame once it ran, so lines
+    // compiled while another one runs don't see its definitions.
+    val prepared = synchronized {
+      prepareProcessLine(code, stmts, currentLine, silent, incrementLine)
+    }
+    prepared.flatMap(_())
+  }
+
+  private def prepareProcessLine(
+      code: String,
+      stmts: Seq[String],
+      currentLine: Int,
+      silent: Boolean,
+      incrementLine: () => Unit
+  ): Res[() => Res[Evaluated]] = {
 
     val wrapperName = Name(wrapperNamePrefix + currentLine)
 
@@ -744,18 +762,19 @@ class Interpreter(
         case Res.Skip if directiveImports.value.nonEmpty => Res.Success(None)
         case other => other.map(Some(_))
       }
-      out <- processedOpt match {
-        case None => Res.Success(Evaluated(Nil, Imports()))
+      run <- processedOpt match {
+        case None =>
+          Res.Success(() => Res.Success(Evaluated(Nil, Imports())))
         case Some(processed) =>
-          evaluateLine(
+          prepareEvaluateLine(
             processed,
             wrapperName.encoded + ".sc",
             wrapperName,
             silent,
             incrementLine
-          ).map(_._1)
+          ).map(run => () => run().map(_._1))
       }
-    } yield out.copy(imports = out.imports ++ hookImports)
+    } yield () => run().map(out => out.copy(imports = out.imports ++ hookImports))
   }
 
   def evaluateLine(
@@ -764,7 +783,26 @@ class Interpreter(
       indexedWrapperName: Name,
       silent: Boolean = false,
       incrementLine: () => Unit
-  ): Res[(Evaluated, Tag)] = synchronized {
+  ): Res[(Evaluated, Tag)] = {
+    // like processLine, running the line without the lock held
+    val prepared = synchronized {
+      prepareEvaluateLine(processed, fileName, indexedWrapperName, silent, incrementLine)
+    }
+    prepared.flatMap(_())
+  }
+
+  /**
+   * Compiles a line and loads its classes
+   *
+   * @return a function running the line, that should be called without the lock held
+   */
+  private def prepareEvaluateLine(
+      processed: Preprocessor.Output,
+      fileName: String,
+      indexedWrapperName: Name,
+      silent: Boolean,
+      incrementLine: () => Unit
+  ): Res[() => Res[(Evaluated, Tag)]] = {
     for {
       _ <- Catching { case e: ThreadDeath => Evaluator.interrupted(e) }
       output <- Res(
@@ -787,18 +825,26 @@ class Interpreter(
           parameters.beforeRun(indexedWrapperName.raw, classNames)
         }
       }
-      res <- eval.processLine(
-        output.classFiles,
-        output.imports,
-        output.usedEarlierDefinitions.getOrElse(Nil),
-        printer,
-        indexedWrapperName,
-        replCodeWrapper.wrapperPath,
-        parameters.pkgName,
-        silent,
-        evalClassloader
+      cls <- eval.loadClass(
+        (parameters.pkgName :+ indexedWrapperName).map(_.backticked).mkString("."),
+        output.classFiles
       )
-    } yield (res, Tag("", "", compilerSettingsTag))
+    } yield {
+      val tag = Tag("", "", compilerSettingsTag)
+      val contextClassLoader = evalClassloader
+      () =>
+        eval.runLine(
+          cls,
+          output.imports,
+          output.usedEarlierDefinitions.getOrElse(Nil),
+          printer,
+          indexedWrapperName,
+          replCodeWrapper.wrapperPath,
+          parameters.pkgName,
+          silent,
+          contextClassLoader
+        ).map((_, tag))
+    }
   }
 
   /**
