@@ -63,15 +63,40 @@ trait InterpAPI {
   val beforeExitHooks: mutable.Buffer[Any => Any]
 
   /**
-   * Functions that will be called right after the code being run is interrupted,
-   * like when pressing Ctrl-C in the REPL
+   * Adds a hook to be called right after the code being run is interrupted, like
+   * when pressing Ctrl-C in the REPL
    *
-   * These are called from a thread other than the one running user code, and are
-   * meant to stop things that interrupting that thread doesn't stop, like jobs running
-   * on a cluster that the interrupted code was waiting for. Exceptions they throw
-   * are caught and reported.
+   * Hooks are called in the order they were added, independently of each other. They're
+   * called from a thread other than the one running user code, and are meant to stop
+   * things that interrupting that thread doesn't stop, like jobs running on a cluster
+   * that the interrupted code was waiting for. Exceptions they throw are caught and
+   * reported, and don't prevent the other hooks from running.
+   *
+   * @param name
+   *   name to identify the hook (see `removePostInterruptHook`)
+   * @param hook
+   *   the hook to add
+   * @return
+   *   true if the hook was freshly added, false if a hook with the same name was
+   *   already added before this call (in which case `hook` isn't added)
    */
-  val postInterruptHooks: mutable.Buffer[() => Unit]
+  def addPostInterruptHook(name: String, hook: () => Unit): Boolean
+
+  /**
+   * Removes a hook added with `addPostInterruptHook`
+   *
+   * @param name
+   *   name that identifies the hook (see `addPostInterruptHook`)
+   * @return
+   *   true if the hook was removed, false if it wasn't found in the current hook list
+   */
+  def removePostInterruptHook(name: String): Boolean
+
+  /**
+   * The hooks to be called right after the code being run is interrupted, along with
+   * their names, in the order they're called (see `addPostInterruptHook`)
+   */
+  def postInterruptHooks(): Seq[(String, () => Unit)]
 
   implicit def scalaVersion: ScalaVersion
 
