@@ -445,12 +445,13 @@ object Repl {
       source: fansi.Attrs
   ) = {
 
-    val traces = Ex.unapplySeq(ex).get.map(exception =>
-      error(exception.toString + newLine +
-        truncateStackTrace(exception.getStackTrace)
-          .map(highlightFrame(_, error, highlightError, source))
-          .mkString(newLine))
-    )
+    val traces = Ex.unapplySeq(ex).get.map { exception =>
+      val frames = truncateStackTrace(exception.getStackTrace)
+        .map(highlightFrame(_, error, highlightError, source).toString)
+      // no empty line for the exceptions that have no stack trace, like the ones that
+      // execute hooks throw to report errors in non-Scala code
+      error((exception.toString +: frames).mkString(newLine))
+    }
     traces.mkString(newLine)
   }
 
