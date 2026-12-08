@@ -165,21 +165,41 @@ class Interpreter(
 
   val beforeExitHooks = mutable.Buffer.empty[Any => Any]
 
-  // added to from user code, and iterated on from the thread handling interruptions
-  val postInterruptHooks: mutable.Buffer[() => Unit] = {
-    import scala.collection.JavaConverters._
-    new java.util.concurrent.CopyOnWriteArrayList[() => Unit].asScala
-  }
+  // added to from user code, and read from the thread handling interruptions
+  private val postInterruptHooks0 = new mutable.ListBuffer[(String, () => Unit)]
+
+  /** See [[InterpAPI.addPostInterruptHook]] */
+  def addPostInterruptHook(name: String, hook: () => Unit): Boolean =
+    postInterruptHooks0.synchronized {
+      !postInterruptHooks0.exists(_._1 == name) && {
+        postInterruptHooks0.append((name, hook))
+        true
+      }
+    }
+
+  /** See [[InterpAPI.removePostInterruptHook]] */
+  def removePostInterruptHook(name: String): Boolean =
+    postInterruptHooks0.synchronized {
+      val idx = postInterruptHooks0.indexWhere(_._1 == name)
+      idx >= 0 && {
+        postInterruptHooks0.remove(idx)
+        true
+      }
+    }
+
+  /** See [[InterpAPI.postInterruptHooks]] */
+  def postInterruptHooks(): Seq[(String, () => Unit)] =
+    postInterruptHooks0.synchronized(postInterruptHooks0.toList)
 
   /**
-   * Runs [[postInterruptHooks]]
+   * Runs the post-interrupt hooks (see [[addPostInterruptHook]])
    *
    * Exceptions thrown by hooks are passed to `onError` rather than thrown, so that a
    * failing hook doesn't prevent the others from running. By default, they're printed
    * as errors.
    */
   def runPostInterruptHooks(onError: Throwable => Unit = reportPostInterruptHookError): Unit =
-    for (hook <- postInterruptHooks.toList)
+    for ((_, hook) <- postInterruptHooks())
       try hook()
       catch {
         case scala.util.control.NonFatal(e) =>
@@ -1253,7 +1273,12 @@ class Interpreter(
     def watchValue[T](v: => T): T = { interp.watchValue(v); v }
 
     val beforeExitHooks = interp.beforeExitHooks
-    val postInterruptHooks = interp.postInterruptHooks
+    def addPostInterruptHook(name: String, hook: () => Unit) =
+      interp.addPostInterruptHook(name, hook)
+    def removePostInterruptHook(name: String) =
+      interp.removePostInterruptHook(name)
+    def postInterruptHooks() =
+      interp.postInterruptHooks()
 
     def usedEarlierDefinitions = frameUsedEarlierDefinitions
 

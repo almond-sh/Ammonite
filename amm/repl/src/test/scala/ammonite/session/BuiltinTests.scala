@@ -275,11 +275,29 @@ object BuiltinTests extends TestSuite {
         @ object Hooks { @volatile var count = 0 }
         defined object Hooks
 
-        @ interp.postInterruptHooks += (() => Hooks.count += 1)
+        @ interp.addPostInterruptHook("one", () => Hooks.count += 1)
+        res1: Boolean = true
 
-        @ interp.postInterruptHooks += (() => sys.error("failing hook"))
+        @ interp.addPostInterruptHook("failing", () => sys.error("failing hook"))
+        res2: Boolean = true
 
-        @ interp.postInterruptHooks += (() => Hooks.count += 10)
+        @ interp.addPostInterruptHook("ten", () => Hooks.count += 10)
+        res3: Boolean = true
+
+        @ interp.addPostInterruptHook("ten", () => Hooks.count += 1000)
+        res4: Boolean = false
+
+        @ interp.addPostInterruptHook("hundred", () => Hooks.count += 100)
+        res5: Boolean = true
+
+        @ interp.removePostInterruptHook("hundred")
+        res6: Boolean = true
+
+        @ interp.removePostInterruptHook("hundred")
+        res7: Boolean = false
+
+        @ val names = interp.postInterruptHooks().map(_._1)
+        names: Seq[String] = List("one", "failing", "ten")
       """)
 
       // what Ctrl-C does in the REPL, once it stopped the thread running user code
