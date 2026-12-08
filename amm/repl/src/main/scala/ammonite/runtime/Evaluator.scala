@@ -20,6 +20,23 @@ trait Evaluator {
   def loadClass(wrapperName: String, classFiles: ClassFiles): Res[Class[_]]
   def evalMain(cls: Class[_], contextClassloader: ClassLoader): Any
 
+  /**
+   * Runs the code of a line, whose class was loaded with [[loadClass]].
+   *
+   * Unlike compiling and loading classes, this can be called concurrently, from several threads.
+   */
+  def runLine(
+      cls: Class[_],
+      newImports: Imports,
+      usedEarlierDefinitions: Seq[String],
+      printer: Printer,
+      indexedWrapperName: Name,
+      wrapperPath: Seq[Name],
+      pkgName: Seq[Name],
+      silent: Boolean,
+      contextClassLoader: ClassLoader
+  ): Res[Evaluated]
+
   def processLine(
       output: ClassFiles,
       newImports: Imports,
@@ -121,16 +138,46 @@ object Evaluator {
     ) = {
       for {
         cls <- loadClass(pkgName.map(_.backticked + ".").mkString + indexedWrapperName.backticked, classFiles)
+        res <- runLine(
+          cls,
+          newImports,
+          usedEarlierDefinitions,
+          printer,
+          indexedWrapperName,
+          wrapperPath,
+          pkgName,
+          silent,
+          contextClassLoader
+        )
+      } yield res
+    }
+
+    def runLine(
+        cls: Class[_],
+        newImports: Imports,
+        usedEarlierDefinitions: Seq[String],
+        printer: Printer,
+        indexedWrapperName: Name,
+        wrapperPath: Seq[Name],
+        pkgName: Seq[Name],
+        silent: Boolean,
+        contextClassLoader: ClassLoader
+    ) = {
+      for {
         _ <- Catching { userCodeExceptionHandler }
       } yield {
         headFrame.usedEarlierDefinitions = usedEarlierDefinitions
 
         // Exhaust the printer iterator now, before exiting the `Catching`
-        // block, so any exceptions thrown get properly caught and handled
-        val iter = evalMain(cls, contextClassLoader).asInstanceOf[Iterator[String]]
+        // block, so any exceptions thrown get properly caught and handled.
+        // The wrapper reads usedEarlierDefinitions while it's being run: these are those of
+        // this line on this thread, even if other lines are run concurrently.
+        Frame.withUsedEarlierDefinitions(usedEarlierDefinitions) {
+          val iter = evalMain(cls, contextClassLoader).asInstanceOf[Iterator[String]]
 
-        if (!silent) evaluatorRunPrinter(iter.foreach(printer.resultStream.print))
-        else evaluatorRunPrinter(iter.foreach(_ => ()))
+          if (!silent) evaluatorRunPrinter(iter.foreach(printer.resultStream.print))
+          else evaluatorRunPrinter(iter.foreach(_ => ()))
+        }
 
         // "" Empty string as cache tag of repl code
         evaluationResult(
