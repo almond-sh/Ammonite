@@ -487,7 +487,13 @@ object Deps {
   val jlineReader = mvn"org.jline:jline-reader:3.14.1"
   val jlineTerminal = mvn"org.jline:jline-terminal:3.14.1"
   val mainargs = mvn"com.lihaoyi::mainargs:0.7.8"
-  val osLib = mvn"com.lihaoyi::os-lib:0.11.10"
+  // 0.11.9 and later target Java 11 with Scala 2.13 - Scala 2 sticks to 0.11.8, to run on Java 8
+  def osLib(sv: String) = {
+    val ver =
+      if (sv.startsWith("2.")) "0.11.8"
+      else "0.11.10"
+    mvn"com.lihaoyi::os-lib:$ver"
+  }
   val pprint = mvn"com.lihaoyi::pprint:0.9.6"
   val requests = mvn"com.lihaoyi::requests:0.9.3"
   val scalaCollectionCompat = mvn"org.scala-lang.modules::scala-collection-compat:2.14.0"
@@ -505,8 +511,13 @@ object Deps {
   val scalazCore = mvn"org.scalaz::scalaz-core:7.2.36"
   val semanticDbScalac = mvn"org.scalameta:::semanticdb-scalac:$scalametaVersion"
   val sourcecode = mvn"com.lihaoyi::sourcecode:0.4.6"
-  val ujson = mvn"com.lihaoyi::ujson:4.4.3"
-  val upickle = mvn"com.lihaoyi::upickle:4.4.3"
+  // From 4.1.0 on, ujson has classes targeting Java 11 (that render doubles) - Scala 2 sticks to
+  // 4.0.x, to run on Java 8
+  def upickleVersion(sv: String): String =
+    if (sv.startsWith("2.")) "4.0.2"
+    else "4.4.3"
+  def ujson(sv: String) = mvn"com.lihaoyi::ujson:${upickleVersion(sv)}"
+  def upickle(sv: String) = mvn"com.lihaoyi::upickle:${upickleVersion(sv)}"
 
   val utest = mvn"com.lihaoyi::utest:0.9.5"
 }
@@ -613,6 +624,16 @@ object scalaCompiler2_12_8Patch extends JavaModule {
   }
 }
 
+/** A Java 8, whose class library modules targeting Java 8 can need to compile against. */
+object java8 extends JavaModule {
+  def jvmVersion: T[String] = "8"
+  /** The JARs of the Java 8 class library that `-release 8` leaves out. */
+  def internalApiJars: T[Seq[PathRef]] = Task {
+    val home = javaHome().map(_.path).getOrElse(sys.error("No Java 8 found"))
+    Seq(home / "jre/lib/rt.jar", home / "lib/tools.jar").map(PathRef(_))
+  }
+}
+
 /** Puts [[scalaCompiler2_12_8Patch]] in the compiler class path of modules built with 2.12.8. */
 trait ScalaCompilerPatchModule extends ScalaModule {
   def scalaCompilerClasspath: T[Seq[PathRef]] = Task {
@@ -624,15 +645,41 @@ trait ScalaCompilerPatchModule extends ScalaModule {
 }
 
 trait AmmInternalModule extends CrossSbtModule with ScalaCompilerPatchModule {
+  /**
+   * The Java version the classes of the module target. Java 8 for Scala 2, whose compilers all
+   * run on it, so that Ammonite does too, whatever the Scala 2 version.
+   */
   def releaseVersion: T[String] = Task {
+    if (scalaVersion().startsWith("2.")) "8"
+    else if (Version(scalaVersion()) >= Version("3.8.0")) "17"
+    else "11"
+  }
+  /**
+   * The JVM the module is compiled with, and its tests run on - not necessarily the oldest one
+   * its classes run on, see [[releaseVersion]].
+   */
+  override def jvmVersion: T[String] = Task {
     if (Version(scalaVersion()) >= Version("3.8.0")) "17"
     else "11"
   }
-  override def jvmVersion: T[String] = releaseVersion
   def artifactName: T[String] = Task {
     "ammonite-" + moduleSegments.parts.dropRight(1).mkString("-").stripPrefix("amm-")
   }
   def isScala2: T[Boolean] = Task { scalaVersion().startsWith("2.") }
+  /**
+   * Whether the module calls JDK APIs that Java 8 has, but that `-release 8` doesn't let us
+   * compile against: `sun.misc.Signal`, or JDI, that lived in `tools.jar` back then. When it
+   * targets Java 8, such a module gets the `rt.jar` and `tools.jar` of a Java 8 at the end of
+   * its compile class path - the classes `-release 8` knows still come from it, so that its
+   * uses of Java 9+ APIs are still errors.
+   */
+  def usesJava8InternalApis: Boolean = false
+  def compileClasspath: T[Seq[PathRef]] = Task {
+    val java8Jars =
+      if (usesJava8InternalApis && releaseVersion() == "8") java8.internalApiJars()
+      else Nil
+    super.compileClasspath() ++ java8Jars
+  }
   def scalacOptions: T[Seq[String]] = Task {
     Seq("-release", releaseVersion())
   }
@@ -765,6 +812,7 @@ trait AmmDependenciesResourceFileModule extends JavaModule {
 object terminal extends Cross[TerminalModule](binCrossScalaVersions)
     with ShortCrossNames[TerminalModule]
 trait TerminalModule extends AmmModule {
+  def usesJava8InternalApis: Boolean = true // sun.misc.Signal, in ConsoleDim
   def mvnDeps: T[Seq[Dep]] = Task {
     super.mvnDeps() ++ Seq(
       Deps.fansi,
@@ -806,7 +854,7 @@ object amm extends Cross[MainModule](binCrossScalaVersions)
       super.mvnDeps() ++ Seq(
         Deps.coursierInterface,
         Deps.scalaCollectionCompat,
-        Deps.ujson
+        Deps.ujson(scalaVersion())
       )
     }
     object test extends AmmTests
@@ -820,6 +868,7 @@ object amm extends Cross[MainModule](binCrossScalaVersions)
   object `debug-adapter` extends Cross[DebugAdapterModule](Seq(scala2_13Versions.last))
       with ShortCrossNames[DebugAdapterModule]
   trait DebugAdapterModule extends AmmModule {
+    def usesJava8InternalApis: Boolean = true // JDI
     def moduleDeps: Seq[PublishModule] = Seq()
     def mvnDeps: T[Seq[Dep]] = Task {
       super.mvnDeps() ++ Seq(
@@ -842,11 +891,9 @@ object amm extends Cross[MainModule](binCrossScalaVersions)
       with ShortCrossNames[DirectivesModule]
   trait DirectivesModule extends AmmModule {
     def moduleDeps: Seq[PublishModule] = Seq()
-    // for tools still running on Java 8 (like the almond launcher), unlike the rest of Ammonite
-    def scalacOptions: T[Seq[String]] = Task {
-      super.scalacOptions().filter(_ != "-release").filter(_ != releaseVersion()) ++
-        Seq("-release", "8")
-    }
+    // for tools still running on Java 8 (like the almond launcher), even with Scala 3, unlike
+    // the rest of Ammonite
+    def releaseVersion: T[String] = "8"
     // its tests are written in Scala 3 (and only compiled for it, from src/test/scala-3)
     object test extends CrossSbtTests with TestModule.Junit4
   }
@@ -1022,6 +1069,7 @@ object amm extends Cross[MainModule](binCrossScalaVersions)
 
   }
   trait ReplModule extends AmmModule {
+    def usesJava8InternalApis: Boolean = true // sun.misc.Signal, in Signaller
     def moduleDeps: Seq[PublishModule] = Seq(
       amm.util(),
       amm.directives(),
@@ -1034,10 +1082,10 @@ object amm extends Cross[MainModule](binCrossScalaVersions)
       Deps.jlineJna,
       Deps.jlineReader,
       Deps.scalaXml(scalaVersion()),
-      Deps.osLib,
+      Deps.osLib(scalaVersion()),
       // from the former amm.runtime
       Deps.classPathUtil,
-      Deps.upickle,
+      Deps.upickle(scalaVersion()),
       Deps.requests,
       Deps.mainargs,
       Deps.coursierDependencyInterface,
@@ -1140,13 +1188,14 @@ object amm extends Cross[MainModule](binCrossScalaVersions)
         Deps.scalazCore,
         Deps.coursierVersions(scalaVersion()),
         // not exposed to thin-mode user code any more, but many test sessions use it
-        Deps.osLib
+        Deps.osLib(scalaVersion())
       )
     }
   }
 }
 
 trait MainModule extends AmmModule {
+  def usesJava8InternalApis: Boolean = true // sun.misc.Signal, in DebuggerRestart
   def mainClass: T[Option[String]] = Some("ammonite.AmmoniteMain")
   def artifactName = "ammonite"
   def moduleDeps: Seq[PublishModule] = Seq(
@@ -1217,7 +1266,7 @@ trait MainModule extends AmmModule {
     def mvnDeps: T[Seq[Dep]] = super.mvnDeps() ++ Seq(
       Deps.scalaJava8Compat,
       // not exposed to thin-mode user code any more, but many test scripts use it
-      Deps.osLib
+      Deps.osLib(scalaVersion())
     )
 
     // Some tests run scripts whose arguments default to os.pwd, and check the
@@ -1265,6 +1314,44 @@ trait ShellModule extends AmmInternalModule {
   def moduleDeps: Seq[JavaModule] = Seq(amm())
   def runModuleDeps: Seq[JavaModule] = Seq(amm.compiler())
   def mainClass: T[Option[String]] = Some("ammonite.AmmoniteMain")
+
+  /**
+   * Runs a few lines with Ammonite on Java 8, the oldest Java version it supports with Scala 2.
+   *
+   * Compiling against the Java 8 API (see [[AmmInternalModule.releaseVersion]]) doesn't tell
+   * whether our dependencies still run on Java 8: os-lib targets Java 11 from 0.11.9 on with
+   * Scala 2.13, and ujson renders doubles with classes targeting Java 11 from 4.1.0 on, for
+   * example. This runs them for real.
+   */
+  def java8Test(): Command[Unit] = Task.Command {
+    if (!isScala2()) sys.error(s"Ammonite doesn't support Java 8 with Scala ${scalaVersion()}")
+    val java8Home = java8.javaHome().map(_.path).getOrElse(sys.error("No Java 8 found"))
+    val code =
+      """val xs = List(1, 2, 3).map(_ * 2)
+        |@deprecated("", "") def old = 2
+        |val n = old
+        |println(s"java=${sys.props("java.specification.version")}")
+        |println(s"sum=${xs.sum + n}")
+        |println(s"files=${os.list(os.pwd).length}")
+        |println(s"json=${upickle.default.write(Map("a" -> 1.5))}")
+        |""".stripMargin
+    val res = os.proc(
+      java8Home / "bin/java",
+      "-cp",
+      runClasspath().map(_.path).mkString(java.io.File.pathSeparator),
+      mainClass().get,
+      "--home",
+      Task.dest / "home",
+      "--no-home-predef",
+      "-c",
+      code
+    ).call(cwd = Task.dest, check = false, mergeErrIntoOut = true)
+    val output = res.out.text()
+    System.err.println(output)
+    val expected = Seq("java=1.8", "sum=14", "files=", """json={"a":1.5}""")
+    if (res.exitCode != 0 || !expected.forall(output.contains))
+      sys.error(s"Running Ammonite on Java 8 failed (exit code ${res.exitCode}), see output above")
+  }
 
   // amm.compiler is built once per binary Scala version, and asks for the oldest full version
   // we support for it - the launcher bundles the exact one it is cross-built for instead

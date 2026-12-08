@@ -24,10 +24,24 @@ object DebuggerRestart {
   def alreadyRestarted(): Boolean =
     sys.env.get(envVar).contains("1")
 
+  /**
+   * The executable of the current JVM, `ProcessHandle.current().info().command()`, via reflection
+   * as `ProcessHandle` is only there from Java 9 on
+   */
+  private def currentCommand(): Option[String] =
+    try {
+      val handleClass = Class.forName("java.lang.ProcessHandle")
+      val handle = handleClass.getMethod("current").invoke(null)
+      val info = handleClass.getMethod("info").invoke(handle)
+      val command = Class.forName("java.lang.ProcessHandle$Info").getMethod("command").invoke(info)
+      Option(command.asInstanceOf[java.util.Optional[String]].orElse(null))
+    } catch {
+      case _: ClassNotFoundException => None
+    }
+
   /** The command starting the current JVM again, with a JDWP agent */
   def command(args: Seq[String]): Seq[String] = {
-    val java = Option(ProcessHandle.current().info().command().orElse(null))
-      .getOrElse(sys.props("java.home") + "/bin/java")
+    val java = currentCommand().getOrElse(sys.props("java.home") + "/bin/java")
     val jvmArgs = ManagementFactory.getRuntimeMXBean.getInputArguments.asScala.toList
     val classPath = sys.props.getOrElse("java.class.path", "")
     val javaCommand = sys.props.getOrElse("sun.java.command", "")
