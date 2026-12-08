@@ -7,6 +7,34 @@ object ParserTests extends TestSuite {
 
   val tests = Tests {
     println("ParserTests")
+    test("cellMagics") {
+      import ammonite.interp.CellMagics
+      val parser = new CellMagics.CellMagicParser(ammonite.compiler.Parsers)
+
+      assert(CellMagics.name("%%python") == Some("python"))
+      assert(CellMagics.name("%%python -o x\nx = 1\n") == Some("python"))
+      assert(CellMagics.name("  %%sql\n") == Some("sql"))
+      assert(CellMagics.name("%%") == None)
+      assert(CellMagics.name("%% python") == None)
+      assert(CellMagics.name("%%(2)") == None)
+      assert(CellMagics.name("val n = 2") == None)
+      assert(CellMagics.name("val n = 2\n%%python") == None)
+
+      // incomplete until the last line is blank
+      assert(parser.split("%%python") == None)
+      assert(parser.split("%%python\nx = 1") == None)
+      assert(parser.split("%%python\nx = 1\n") == Some(Right(Seq("%%python\nx = 1\n"))))
+      assert(parser.split("%%python\nx = 1\n  ") == Some(Right(Seq("%%python\nx = 1\n  "))))
+      // what the front-ends do once they read a command
+      assert(
+        parser.split("%%python\nx = 1", ignoreIncomplete = false) ==
+          Some(Right(Seq("%%python\nx = 1")))
+      )
+
+      // Scala code is left to the underlying parser
+      assert(parser.split("val n = (") == None)
+      assert(parser.split("val n = 2") == Some(Right(Seq("val n = 2"))))
+    }
     test("shebang") {
       def check(original: String, expected: String) = {
         val skipped = ammonite.interp.Interpreter.skipSheBangLine(

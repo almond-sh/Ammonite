@@ -8,7 +8,7 @@ import ammonite.terminal.Filter
 import ammonite.util.Util.{newLine, normalizeNewlines}
 import ammonite.util._
 import ammonite.compiler.iface.{CodeWrapper, CompilerBuilder, Parser}
-import ammonite.interp.Interpreter
+import ammonite.interp.{CellMagics, Interpreter}
 import ammonite.repl.bsp.{ReplBspServer, ReplBspSession}
 import ammonite.repl.debugger.ReplDebugger
 import coursierapi.Dependency
@@ -50,10 +50,15 @@ class Repl(
 
   val prompt = Ref("@ ")
 
-  /** Also accepts the debugger commands, like `:break 3`, if the debugger is enabled */
-  private val frontEndParser =
-    if (debugger) new ReplDebugger.CommandsParser(parser)
-    else parser
+  /**
+   * Also accepts cell magic commands, like `%%python` ones, and the debugger commands, like
+   * `:break 3`, if the debugger is enabled
+   */
+  private val frontEndParser = {
+    val parser0 = new CellMagics.CellMagicParser(parser)
+    if (debugger) new ReplDebugger.CommandsParser(parser0)
+    else parser0
+  }
 
   val frontEnd = Ref[FrontEnd](
     if (scala.util.Properties.isWin)
@@ -312,13 +317,8 @@ class Repl(
       if (replDebugger.nonEmpty && ReplDebugger.isCommand(code)) {
         replDebugger.foreach(_.replCommand(code))
         Res.Success(Evaluated(Nil, Imports()))
-      } else if (code.startsWith("package "))
-        interp.processRawSource(code, s"source-$currentLine.scala").map { _ =>
-          currentLine += 1
-          Evaluated(Nil, Imports())
-        }
-      else
-        try interp.processLine(code, stmts, currentLine, false, () => currentLine += 1)
+      } else
+        try interp.processCommand(code, stmts, currentLine, false, () => currentLine += 1)
         finally replDebugger.foreach(_.afterRun())
     }
   } yield {
@@ -445,12 +445,13 @@ object Repl {
       source: fansi.Attrs
   ) = {
 
-    val traces = Ex.unapplySeq(ex).get.map(exception =>
-      error(exception.toString + newLine +
-        truncateStackTrace(exception.getStackTrace)
-          .map(highlightFrame(_, error, highlightError, source))
-          .mkString(newLine))
-    )
+    val traces = Ex.unapplySeq(ex).get.map { exception =>
+      val frames = truncateStackTrace(exception.getStackTrace)
+        .map(highlightFrame(_, error, highlightError, source).toString)
+      // no empty line for the exceptions that have no stack trace, like the ones that
+      // execute hooks throw to report errors in non-Scala code
+      error((exception.toString +: frames).mkString(newLine))
+    }
     traces.mkString(newLine)
   }
 
