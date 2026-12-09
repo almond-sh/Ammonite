@@ -75,7 +75,7 @@ class HistoryFilter(history: () => IndexedSeq[String], commentStartColor: fansi.
 
       // We're searching for nothing in particular; in this case,
       // show a help message instead of an unhelpful, empty buffer
-      case Some(b) if b.isEmpty =>
+      case Some(_) =>
         val msg = commentStartColor(HistoryFilter.emptySearchMessage).render
         // The cursor in this case always goes to zero
         (Some(start), Vector(), msg, 0)

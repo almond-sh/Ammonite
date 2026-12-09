@@ -231,7 +231,7 @@ class Parsers extends IParser {
       (statement, Nil)
     else {
       var updatedStatement = statement
-      var importTrees = Array.newBuilder[ImportTree]
+      var importTrees = Seq.newBuilder[ImportTree]
       stats.foreach {
         case i: untpd.Import =>
           val exprs = importExprs(i)
@@ -274,7 +274,7 @@ class Parsers extends IParser {
           }
         case _ =>
       }
-      (updatedStatement, importTrees.result)
+      (updatedStatement, importTrees.result())
     }
   }
 

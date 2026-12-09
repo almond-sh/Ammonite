@@ -15,7 +15,7 @@ import scala.build.bsp.{
   WrappedSourcesResult
 }
 
-import scala.collection.JavaConverters._
+import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
 /**

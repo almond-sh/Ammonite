@@ -2,6 +2,7 @@ package ammonite.repl.api
 
 import scala.collection.generic.CanBuildFrom
 import scala.collection.{IndexedSeqLike, mutable}
+import scala.language.implicitConversions
 
 class History(s: Vector[String])
     extends IndexedSeq[String]

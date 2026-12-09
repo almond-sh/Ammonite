@@ -12,7 +12,7 @@ import dependency.ScalaParameters
 import dependency.api.ops._
 import dependency.parser.DependencyParser
 
-import scala.collection.JavaConverters._
+import scala.jdk.CollectionConverters._
 import scala.util.{Failure, Success, Try}
 
 /**
@@ -439,7 +439,8 @@ object ImportHook {
         wrapperPath: Seq[Name]
     ) = {
       val urlOpt = (tree.prefix.iterator ++ tree.mappings.iterator.flatMap(_.map(_._1).iterator))
-        .toStream
+        .take(1)
+        .toList
         .headOption
       urlOpt match {
         case Some(url) if url.startsWith("ivy:") =>

@@ -11,6 +11,5 @@ class TermRefNames3_8_2 extends TermRefNames {
     ref.designator match {
       case n: Name => Some(n.decode.toString)
       case s: Symbol => Some(s.name.decode.toString)
-      case _ => None
     }
 }

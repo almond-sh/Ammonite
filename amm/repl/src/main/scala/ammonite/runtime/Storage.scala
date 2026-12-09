@@ -65,7 +65,7 @@ object Storage {
     }
   }
   private object DependencyLike {
-    import scala.collection.JavaConverters._
+    import scala.jdk.CollectionConverters._
     final case class ModuleLike(org: String, name: String, attributes: Map[String, String]) {
       def module: Module =
         Module.of(org, name, attributes.asJava)

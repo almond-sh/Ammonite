@@ -220,7 +220,7 @@ object AmmonitePlugin {
               .members
               .filter(saneSym(_))
               .groupBy(_.name.decoded)
-              .mapValues(_.map(_.isType).toVector)
+              .map { case (k, v) => k -> v.map(_.isType).toVector }
 
           val renamings = for {
             t @ g.ImportSelector(name, _, rename, _) <- selectors
@@ -261,7 +261,7 @@ object AmmonitePlugin {
     val grouped =
       symbols.distinct
         .groupBy { case (a, b, c, d) => (b, c, d) }
-        .mapValues(_.map(_._1))
+        .map { case (k, v) => k -> v.map(_._1) }
 
     val open = for {
       ((fromName, toName, importString), items) <- grouped

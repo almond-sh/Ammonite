@@ -27,6 +27,8 @@ object FrontEndUtils {
     ammonite.util.Util.transpose(grouped).iterator.flatMap {
       case first :+ last =>
         first.map(x => x ++ " " * (width / columns - x.length)) :+ last :+ fansi.Str(newLine)
+      case _ =>
+        Nil
     }.map(_.render)
   }
 

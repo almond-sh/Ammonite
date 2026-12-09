@@ -156,7 +156,9 @@ object Scripts {
                         printHelpOnError = true,
                         docsOnNewLine = false,
                         customName = None,
-                        customDoc = None
+                        customDoc = None,
+                        sorted = true,
+                        nameMapper = mainargs.Util.kebabCaseNameMapper
                       )
                     )
                 }

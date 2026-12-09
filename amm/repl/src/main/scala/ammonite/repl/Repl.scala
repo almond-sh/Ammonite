@@ -424,7 +424,9 @@ object Repl {
         source(f.getFileName) ++ lineSuffix
       }
 
-    val prefix :+ clsName = f.getClassName.split('.').toSeq
+    val classNameParts = f.getClassName.split('.').toSeq
+    val prefix = classNameParts.init
+    val clsName = classNameParts.last
     val prefixString = prefix.map(_ + '.').mkString("")
     val clsNameString = clsName // .replace("$", error("$"))
     val method =

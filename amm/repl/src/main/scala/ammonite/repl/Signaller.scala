@@ -27,7 +27,7 @@ case class Signaller(sigStr: String)(f: => Unit) extends Scoped {
 
     try t
     finally {
-      val head :: tail = handlers(sig)
+      val tail = handlers(sig).tail
       handlers(sig) = tail
       val handlerToRegister = tail.headOption.getOrElse(sun.misc.SignalHandler.SIG_DFL)
       sun.misc.Signal.handle(sig, handlerToRegister)

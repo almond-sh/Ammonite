@@ -2,6 +2,7 @@ package ammonite.repl.api
 
 import scala.collection.generic.IsSeq
 import scala.collection.{Iterable, SeqOps, mutable}
+import scala.language.implicitConversions
 
 class History(s: Vector[String])
     extends IndexedSeq[String] {

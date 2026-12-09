@@ -126,7 +126,7 @@ case class Main(
    */
   def instantiateRepl() = {
 
-    loadedPredefFile.right.map { predefFileInfoOpt =>
+    loadedPredefFile.map { predefFileInfoOpt =>
       val augmentedImports =
         if (defaultPredef) Defaults.replImports ++ Interpreter.predefImports
         else Imports()
@@ -164,7 +164,7 @@ case class Main(
   }
 
   def instantiateInterpreter() = {
-    loadedPredefFile.right.flatMap { predefFileInfoOpt =>
+    loadedPredefFile.flatMap { predefFileInfoOpt =>
       val augmentedImports =
         if (defaultPredef) Interpreter.predefImports
         else Imports()

@@ -2,6 +2,7 @@ package ammonite.terminal
 
 import scala.annotation.tailrec
 import scala.collection.mutable
+import scala.language.implicitConversions
 
 /**
  * Encapsulates the common configuration and logic around reading a single

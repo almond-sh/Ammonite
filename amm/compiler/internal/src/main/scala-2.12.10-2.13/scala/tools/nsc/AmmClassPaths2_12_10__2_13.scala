@@ -101,17 +101,17 @@ final class WhiteListClassPath2_12_10__2_13(
 ) extends scala.tools.nsc.classpath.AggregateClassPath(aggregates) {
   override def findClassFile(name: String): Option[AbstractFile] = {
     val tokens = name.split('.')
-    if (Util.lookupWhiteList(whitelist, tokens.init ++ Seq(tokens.last + ".class")))
+    if (Util.lookupWhiteList(whitelist, tokens.init.toSeq ++ Seq(tokens.last + ".class")))
       super.findClassFile(name)
     else None
   }
   override def list(inPackage: PackageName): ClassPathEntries = {
     val superList = super.list(inPackage)
     ClassPathEntries(
-      superList.packages.filter(p => Util.lookupWhiteList(whitelist, p.name.split('.'))),
+      superList.packages.filter(p => Util.lookupWhiteList(whitelist, p.name.split('.').toSeq)),
       superList.classesAndSources.filter { t =>
         val pkg = inPackage.dottedString
-        Util.lookupWhiteList(whitelist, pkg.split('.') ++ Seq(t.name + ".class"))
+        Util.lookupWhiteList(whitelist, pkg.split('.').toSeq ++ Seq(t.name + ".class"))
       }
     )
   }

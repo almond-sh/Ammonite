@@ -100,7 +100,7 @@ object ${indexedWrapperName.backticked}{
       val requiredVals = reqVals
         .distinct
         .groupBy(_._1)
-        .mapValues(_.map(_._2))
+        .map { case (k, v) => k -> v.map(_._2) }
         .toVector
         .sortBy(_._1.raw)
         .collect {

@@ -112,6 +112,12 @@ object AmmoniteMain {
             case (Some(code), Nil) =>
               runner.runCode(code)
 
+            case (Some(_), extra) =>
+              runner.printError(
+                "Unexpected argument(s) after --code: " + extra.mkString(" ")
+              )
+              false
+
             case (None, Nil) =>
               runner.printInfo("Loading...")
               runner.runRepl()

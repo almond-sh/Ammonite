@@ -6,6 +6,7 @@ package ammonite.util
 
 import java.io.PrintStream
 
+import scala.language.implicitConversions
 import scala.reflect.NameTransformer
 
 /**
@@ -158,7 +159,7 @@ object Name {
           !s.contains(blockCommentStart) &&
           !s.contains(lineCommentStart)
 
-      if (valid) s else '`' + s + '`'
+      if (valid) s else "`" + s + "`"
     }
   }
 }

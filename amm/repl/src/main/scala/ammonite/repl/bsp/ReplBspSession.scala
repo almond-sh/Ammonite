@@ -9,7 +9,7 @@ import java.util.zip.ZipFile
 import ammonite.runtime.{Frame, FrameOutputs}
 import ch.epfl.scala.bsp4j._
 
-import scala.collection.JavaConverters._
+import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
 /**

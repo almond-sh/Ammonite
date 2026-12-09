@@ -643,7 +643,7 @@ object Compiler:
     with reporting.UniqueMessagePositions with reporting.HideNonSensicalMessages
 
   private def enumerateVdFiles(d: VirtualDirectory): Iterator[AbstractFile] =
-    val (subs, files) = d.iterator.partition(_.isDirectory)
+    val (subs, files) = d.iterator().partition(_.isDirectory)
     files ++ subs.map(_.asInstanceOf[VirtualDirectory]).flatMap(enumerateVdFiles)
 
   private def files(d: VirtualDirectory): Iterator[(String, Array[Byte])] =
@@ -676,7 +676,7 @@ object Compiler:
   def directory(path: Path): AbstractFile =
     new PlainFile(dotty.tools.io.Directory(path))
 
-  def addToClasspath(classFiles: Traversable[(String, Array[Byte])],
+  def addToClasspath(classFiles: Iterable[(String, Array[Byte])],
                      dynamicClasspath: AbstractFile,
                      outputDir: Option[Path]): Unit = {
 

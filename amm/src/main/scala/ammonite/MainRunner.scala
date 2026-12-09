@@ -103,10 +103,11 @@ class MainRunner(
         false
 
       case Res.Success(value) =>
-        if (printing && value != ()) outprintStream.println(pprint.PPrinter.BlackWhite(value))
+        if (printing && value != (())) outprintStream.println(pprint.PPrinter.BlackWhite(value))
         true
 
       case Res.Skip => true // do nothing on success, everything's already happened
+      case Res.Exit(_) => true
     }
     success
   }

@@ -190,9 +190,8 @@ object SpecialClassLoader {
         (simpleNameRegex.findPrefixOf(path.last) != Some(path.last)) &&
         !path.last.endsWith(".class")
       }
-      os.walk(os.Path(d), skip = skipSuspicious).map(x => (Right(x), os.mtime(x))).map {
-        case (e, lm) =>
-          (e.right.map(_.toNIO.toUri.toURL), lm)
+      os.walk(os.Path(d), skip = skipSuspicious).map { x =>
+        (Right(x.toNIO.toUri.toURL), os.mtime(x))
       }
     }
 
@@ -215,7 +214,7 @@ object SpecialClassLoader {
         SpecialClassLoader.urlLastModified(p).toSeq.map((Right(p), _))
     }
 
-    mtimes
+    mtimes.toSeq
   }
 
   def urlLastModified(url: URL): Option[Long] = {
@@ -352,7 +351,7 @@ class SpecialClassLoader(
 
   }
   def allJars: Seq[URL] = {
-    this.getURLs ++ (parent match {
+    this.getURLs.toSeq ++ (parent match {
       case t: SpecialClassLoader => t.allJars
       case _ => Nil
     })
