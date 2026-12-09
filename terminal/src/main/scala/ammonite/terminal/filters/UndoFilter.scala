@@ -128,6 +128,8 @@ case class UndoFilter(maxUndo: Int = 25) extends DelegateFilter {
       case TS(q ~: rest, b, c, _) =>
         pushUndos(b, c)
         None
+      case _ =>
+        None
     },
     action(Ctrl('-')) { case TS(rest, b, c, _) => wrap(undo(b, c), rest) },
     action(SpecialKeys.Alt + 'r') { case TS(rest, b, c, _) => wrap(undo(b, c), rest) },

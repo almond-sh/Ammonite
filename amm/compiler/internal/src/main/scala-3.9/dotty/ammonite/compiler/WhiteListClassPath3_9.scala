@@ -13,7 +13,7 @@ class WhiteListClassPath3_9(aggregates: Seq[ClassPath], whitelist: Set[Seq[Strin
   // findClassFile goes through findClassFileAndModuleFile since 3.9.0
   override def findClassFileAndModuleFile(name: String, findModule: Boolean) = {
     val tokens = name.split('.')
-    if (Util.lookupWhiteList(whitelist, tokens.init ++ Seq(tokens.last + ".class"))) {
+    if (Util.lookupWhiteList(whitelist, tokens.init.toSeq ++ Seq(tokens.last + ".class"))) {
       super.findClassFileAndModuleFile(name, findModule)
     } else None
   }
@@ -21,9 +21,12 @@ class WhiteListClassPath3_9(aggregates: Seq[ClassPath], whitelist: Set[Seq[Strin
   override def list(inPackage: PackageName) = {
     val superList = super.list(inPackage)
     ClassPathEntries(
-      superList.packages.filter { p => Util.lookupWhiteList(whitelist, p.name.split('.')) },
+      superList.packages.filter { p => Util.lookupWhiteList(whitelist, p.name.split('.').toSeq) },
       superList.classesAndSources.filter { t =>
-        Util.lookupWhiteList(whitelist, inPackage.dottedString.split('.') ++ Seq(t.name + ".class"))
+        Util.lookupWhiteList(
+          whitelist,
+          inPackage.dottedString.split('.').toSeq ++ Seq(t.name + ".class")
+        )
       }
     )
   }

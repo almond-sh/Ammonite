@@ -95,12 +95,11 @@ object Pressy {
       // - There's a public-but-incomplete implementation of rule-based backquoting in
       //   Printers.quotedName
       val nullOutputStream = new OutputStream() { def write(b: Int): Unit = {} }
-      val backQuoter = new pressy.CodePrinter(
-        new PrintWriter(nullOutputStream),
-        printRootPkg = false
-      ) {
+      class BackQuoter
+          extends pressy.CodePrinter(new PrintWriter(nullOutputStream), printRootPkg = false) {
         def apply(decodedName: pressy.Name): String = printedName(decodedName, decoded = true)
       }
+      val backQuoter = new BackQuoter
 
       (member: pressy.Member) => {
         import pressy._

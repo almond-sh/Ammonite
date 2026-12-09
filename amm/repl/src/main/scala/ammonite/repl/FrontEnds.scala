@@ -2,7 +2,7 @@ package ammonite.repl
 
 import java.io.{InputStream, OutputStream}
 
-import scala.collection.JavaConverters._
+import scala.jdk.CollectionConverters._
 import fastparse.Parsed
 import fastparse.ParserInput
 import org.jline.reader._
@@ -175,7 +175,16 @@ class AmmParser(codeParser: IParser) extends Parser {
       wordCursor: Int,
       cursor: Int,
       val stmts: Seq[String] = Seq.empty // needed for interpreter
-  ) extends defaultParser.ArgumentList(line, words, wordIndex, wordCursor, cursor)
+  ) extends defaultParser.ArgumentList(
+        line,
+        words,
+        wordIndex,
+        wordCursor,
+        cursor,
+        null, // openingQuote
+        wordCursor, // rawWordCursor
+        words.get(wordIndex).length // rawWordLength
+      )
 
   var addHistory: String => Unit = x => ()
 

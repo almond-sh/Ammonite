@@ -158,7 +158,7 @@ final class CustomURLZipArchive(val url: java.net.URL) extends AbstractFile with
     val in = new ZipInputStream(new ByteArrayInputStream(Streamable.bytes(input)))
 
     @annotation.tailrec
-    def loop() {
+    def loop(): Unit = {
       val zipEntry = in.getNextEntry
 
       if (zipEntry != null) {
@@ -172,7 +172,7 @@ final class CustomURLZipArchive(val url: java.net.URL) extends AbstractFile with
                 val baos = new java.io.ByteArrayOutputStream
                 val b = Array.ofDim[Byte](16 * 1024)
 
-                def loop() {
+                def loop(): Unit = {
                   val read = in.read(b, 0, b.length)
                   if (read >= 0) {
                     baos.write(b, 0, read)

@@ -70,7 +70,9 @@ object MainTests extends TestSuite {
         // Ammonite generates for scripts with main methods
         val evaled = exec("Main.sc")
         assert(evaled.success)
-        val err = evaled.err
+        // leaving out the "Compiling /path/to/Main.sc" line, as the path itself
+        // may contain "warning"
+        val err = evaled.err.split("\r?\n").filterNot(_.startsWith("Compiling ")).mkString("\n")
         assert(!err.toLowerCase(java.util.Locale.ROOT).contains("warning"))
       }
       test("captureChecking") {

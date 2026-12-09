@@ -21,10 +21,10 @@ sealed abstract class Res[+T] {
 }
 
 object Res {
-  def fold[M[_] <: Traversable[_], T, V](init: V, inputs: M[T])(f: (V, T) => Res[V]): Res[V] = {
+  def fold[M[X] <: Iterable[X], T, V](init: V, inputs: M[T])(f: (V, T) => Res[V]): Res[V] = {
     inputs.foldLeft[Res[V]](Res.Success(init)) {
       case (f: Failing, _) => f
-      case (Res.Success(prev), x: T) => f(prev, x)
+      case (Res.Success(prev), x) => f(prev, x)
     }
   }
 
@@ -32,7 +32,7 @@ object Res {
    * Maps a Res-returning function across a collection `M[T]`, failing fast and
    * bailing out if any individual element fails.
    */
-  def map[M[_] <: Traversable[_], T, V](inputs: M[T])(f: T => Res[V])(implicit
+  def map[M[X] <: Iterable[X], T, V](inputs: M[T])(f: T => Res[V])(implicit
       cbf: Factory[V, M[V]]
   ): Res[M[V]] = {
 

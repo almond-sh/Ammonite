@@ -4,7 +4,7 @@ import java.io.PrintStream
 
 import coursierapi.{Cache, Dependency, Fetch, Logger, Repository}
 
-import scala.collection.JavaConverters._
+import scala.jdk.CollectionConverters._
 import scala.util.Try
 
 object IvyThing {

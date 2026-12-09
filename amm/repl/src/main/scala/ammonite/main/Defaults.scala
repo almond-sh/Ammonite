@@ -44,6 +44,7 @@ object Defaults extends DefaultsScalaVersionSpecific {
               throw new Exception(s"Cannot parse line '$other' from resource $resourceName")
           }
         )
+        .toSeq
     } finally {
       if (is != null)
         is.close()

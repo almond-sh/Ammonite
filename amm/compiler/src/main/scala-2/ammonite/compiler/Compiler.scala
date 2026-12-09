@@ -82,7 +82,7 @@ object Compiler {
    * Writes files to dynamicClasspath. Needed for loading cached classes.
    */
   def addToClasspath(
-      classFiles: Traversable[(String, Array[Byte])],
+      classFiles: Iterable[(String, Array[Byte])],
       dynamicClasspath: VirtualDirectory,
       outputDir: Option[Path]
   ): Unit = {
@@ -157,7 +157,7 @@ object Compiler {
     if (sys.env.contains("DIE")) ???
     val PluginXML = "scalac-plugin.xml"
     lazy val plugins0 = {
-      import scala.collection.JavaConverters._
+      import scala.jdk.CollectionConverters._
       val loader = pluginClassloader
 
       val urls = loader
@@ -184,7 +184,7 @@ object Compiler {
       val plugins = for {
         (name, className) <- pluginNames.distinct
         classOpt =
-          try Some(loader.loadClass(className))
+          try Some[Class[_]](loader.loadClass(className))
           catch { case _: ClassNotFoundException => None }
       } yield (name, className, classOpt)
 

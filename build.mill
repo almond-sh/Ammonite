@@ -685,7 +685,7 @@ trait AmmInternalModule extends CrossSbtModule with ScalaCompilerPatchModule {
   }
   override def scalaLibraryMvnDeps: T[Seq[Dep]] = Task {
     val scalaV = scalaVersion()
-    val scalaO = scalaOrganization()
+    val scalaO = mill.javalib.api.JvmWorkerUtil.scalaOrganization(scalaV)
     if (isScala3(scalaV)) Seq(
       mvn"$scalaO::scala3-library:$scalaV"
     )
@@ -1145,7 +1145,6 @@ object amm extends Cross[MainModule](binCrossScalaVersions)
       def jvmVersion: T[String] = amm.compiler.internal(crossValue).jvmVersion()
       // ...and the JVM the compiler runs on: the Scala 3 compiler bridge for recent
       // versions needs a newer JVM than the module under test is built with
-      def jvmId = amm.compiler.internal(crossValue).jvmId
       def javaHome = amm.compiler.internal(crossValue).javaHome
 
       def moduleDeps: Seq[JavaModule] = super.moduleDeps ++ Seq(amm.compiler())
@@ -1258,7 +1257,6 @@ trait MainModule extends AmmModule {
     def jvmVersion: T[String] = amm.compiler.internal(crossValue).jvmVersion()
     // ...and the JVM the compiler runs on: the Scala 3 compiler bridge for recent
     // versions needs a newer JVM than the module under test is built with
-    def jvmId = amm.compiler.internal(crossValue).jvmId
     def javaHome = amm.compiler.internal(crossValue).javaHome
 
     def moduleDeps: Seq[JavaModule] =
@@ -1393,9 +1391,7 @@ trait ShellModule extends AmmInternalModule {
         val classLoaderContent = ClassLoaderContent.fromUrls(cp.map(_.toNIO.toUri.toASCIIString))
         val params = Parameters.Bootstrap(Seq(classLoaderContent), mainClass)
           .withPreamble(
-            Preamble()
-              .withKind(Preamble.Kind.Bat)
-              .withJavaOpts(jvmOpts)
+            Preamble().copy(kind = Preamble.Kind.Bat, javaOpts = jvmOpts)
           )
         val thread = Thread.currentThread()
         val cl = thread.getContextClassLoader

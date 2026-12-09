@@ -31,7 +31,7 @@ class ReporterMaker2_13_12 extends ReporterMaker {
             errorLogger(pos, msg)
           case WARNING =>
             warningLogger(pos, msg)
-          case INFO =>
+          case _ =>
             infoLogger(pos, msg)
         }
 

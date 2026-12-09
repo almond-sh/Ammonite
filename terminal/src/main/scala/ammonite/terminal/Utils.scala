@@ -3,6 +3,7 @@ package ammonite.terminal
 import java.io.{OutputStream, ByteArrayOutputStream, Writer}
 
 import scala.annotation.tailrec
+import scala.language.implicitConversions
 
 /**
  * Prints stuff to an ad-hoc logging file when running the ammonite repl or
@@ -22,7 +23,7 @@ object Debug {
   }
   def apply(s: Any) = {
     if (System.getProperty("ammonite-sbt-build") == "true")
-      debugOutput.write((System.currentTimeMillis() + "\t\t" + s + "\n").getBytes)
+      debugOutput.write(s"${System.currentTimeMillis()}\t\t$s\n".getBytes)
   }
 }
 

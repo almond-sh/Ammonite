@@ -85,7 +85,7 @@ final case class ScriptProcessor(
       diagnostics ++= l
 
     val blocks = for {
-      elems <- splittedScript.right.toSeq
+      elems <- splittedScript.toSeq
       Parser.ScriptBlock(startIdx, leadingSpaces, statements) <- elems
     } yield {
       val (statements0, importTrees) = parser.parseImportHooksWithIndices(codeSource, statements)
@@ -140,7 +140,9 @@ final case class ScriptProcessor(
                   Nil
                 case Right(res) =>
                   val (warnings, others) = res.partition(_.isInstanceOf[ImportHook.Result.Warning])
-                  for (ImportHook.Result.Warning(message) <- warnings)
+                  val messages =
+                    warnings.collect { case ImportHook.Result.Warning(message) => message }
+                  for (message <- messages)
                     diagnostics += Diagnostic("WARNING", start, end, message)
                   others
               }

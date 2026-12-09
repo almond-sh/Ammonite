@@ -12,7 +12,7 @@ class WhiteListClassPath3_0_0__3_3(aggregates: Seq[ClassPath], whitelist: Set[Se
     extends dotty.tools.dotc.classpath.AggregateClassPath(aggregates) {
   override def findClassFile(name: String) = {
     val tokens = name.split('.')
-    if (Util.lookupWhiteList(whitelist, tokens.init ++ Seq(tokens.last + ".class"))) {
+    if (Util.lookupWhiteList(whitelist, tokens.init.toSeq ++ Seq(tokens.last + ".class"))) {
       super.findClassFile(name)
     } else None
   }
@@ -20,9 +20,12 @@ class WhiteListClassPath3_0_0__3_3(aggregates: Seq[ClassPath], whitelist: Set[Se
   override def list(inPackage: PackageName) = {
     val superList = super.list(inPackage)
     ClassPathEntries(
-      superList.packages.filter { p => Util.lookupWhiteList(whitelist, p.name.split('.')) },
+      superList.packages.filter { p => Util.lookupWhiteList(whitelist, p.name.split('.').toSeq) },
       superList.classesAndSources.filter { t =>
-        Util.lookupWhiteList(whitelist, inPackage.dottedString.split('.') ++ Seq(t.name + ".class"))
+        Util.lookupWhiteList(
+          whitelist,
+          inPackage.dottedString.split('.').toSeq ++ Seq(t.name + ".class")
+        )
       }
     )
   }

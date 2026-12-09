@@ -5,7 +5,7 @@ import java.util.concurrent.ConcurrentHashMap
 import ammonite.compiler.iface.{CodeWrapper, Compiler => AmmCompiler, CompilerBuilder}
 import ammonite.util.{Imports, Printer}
 
-import scala.collection.JavaConverters._
+import scala.jdk.CollectionConverters._
 import scala.collection.mutable
 
 final class ScriptCompiler(
@@ -120,7 +120,7 @@ final class ScriptCompiler(
     compiler.writeSources()
   }
 
-  private final case class InMemoryCacheKey(
+  private case class InMemoryCacheKey(
       settings: Seq[String],
       script: Script,
       dependencies: Script.ResolvedDependencies

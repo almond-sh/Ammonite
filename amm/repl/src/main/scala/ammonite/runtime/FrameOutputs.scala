@@ -197,7 +197,7 @@ final class FrameOutputs(
    *
    * @param path path of the source, relative to the source directories, without extension
    */
-  final case class Pending(frame: Frame, path: os.SubPath, processed: Preprocessor.Output) {
+  case class Pending(frame: Frame, path: os.SubPath, processed: Preprocessor.Output) {
 
     /** Whether Ammonite wrapped the user code, or passes it as is to the compiler */
     def isWrapped: Boolean =

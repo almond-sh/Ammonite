@@ -91,7 +91,7 @@ object FullReplAPI {
     def colors: Ref[Colors]
 
     def combinePrints(iters: Iterator[String]*) = {
-      iters.toIterator
+      iters.iterator
         .filter(_.nonEmpty)
         .flatMap(Iterator(newLine) ++ _)
         .drop(1)
@@ -176,12 +176,16 @@ object FullReplAPI {
                 printer.copy(additionalHandlers = handler.orElse(printer.additionalHandlers))
               case _ => printer
             }
-            printer0.tokenize(
+            val tokens = printer0.tokenize(
               value0,
               height = printer0.defaultHeight - prefix.completedLineCount,
               initialOffset = prefix.lastLineLength
-            ).toStream
-          case Some(s) => Seq(pprinter().colorLiteral(s))
+            ).buffered
+            // Compute the first token - and so evaluate the value - right away, from here,
+            // rather than later on, when the caller goes through the returned iterator
+            if (tokens.hasNext) tokens.head
+            tokens
+          case Some(s) => Iterator(pprinter().colorLiteral(s))
         }
 
         output.iterator.map(_.render) ++ rhs.map(_.render)
