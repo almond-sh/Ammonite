@@ -61,6 +61,10 @@ object Lexer {
       val c = chars(col)
       if (isWhitespace(c))
         col += 1
+      else if (c == '/' && col + 1 < length && chars(col + 1) == '/')
+        // `//` at the start of a token: a comment, up to the end of the line, like in the
+        // using_directives Java library (`//> using dep foo:bar:1.0 // a comment`)
+        col = length
       else if (c == ',' && (col + 1 >= length || isWhitespace(chars(col + 1)))) {
         // Standalone comma: deprecated separator
         buf += Token.Comma(pos(col))

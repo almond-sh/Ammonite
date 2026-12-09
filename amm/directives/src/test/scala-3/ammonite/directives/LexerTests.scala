@@ -194,6 +194,29 @@ class LexerTests:
     assertTrue(s"tokens=$tokens", err.exists(_.contains("Whitespace is required")))
   }
 
+  @Test def trailing_comment_is_ignored(): Unit = {
+    val tokens =
+      lexTokens("//> using dep org.apache.spark::spark-sql:3.5.9 // Or use any 3.x version, \"here\"")
+    assertEquals(3, tokens.length)
+    assertEquals(
+      Seq("dep", "org.apache.spark::spark-sql:3.5.9"),
+      tokens.collect { case Token.Ident(v, _) => v }
+    )
+  }
+
+  @Test def double_slash_within_value_is_kept(): Unit = {
+    val tokens = lexTokens("//> using repository https://repo.example.com/maven2")
+    assertEquals(
+      Seq("repository", "https://repo.example.com/maven2"),
+      tokens.collect { case Token.Ident(v, _) => v }
+    )
+  }
+
+  @Test def double_slash_within_quoted_value_is_kept(): Unit = {
+    val tokens = lexTokens("""//> using dep "a // b"""")
+    assertEquals(Seq("a // b"), tokens.collect { case Token.StringLit(v, _) => v })
+  }
+
   @Test def positions_account_for_indentation_and_spaces_before_using(): Unit = {
     val src = "  //>   using dep foo\n"
     val result = UsingDirectivesParser.parse(src)
