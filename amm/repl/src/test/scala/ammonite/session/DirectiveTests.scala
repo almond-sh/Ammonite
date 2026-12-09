@@ -256,6 +256,15 @@ object DirectiveTests extends TestSuite {
         @ //> using dep com.lihaoyi
         error: (console):1:11: Invalid dependencies
       """)
+
+      test("trailingComment") - check.session(s"""
+        @ //> using dep com.lihaoyi::scalatags:0.12.0 // or any other version
+
+        @ import scalatags.Text.all._
+
+        @ div("Hello").render
+        res1: String = "<div>Hello</div>"
+      """)
     }
 
     test("repository") - check.session("""
