@@ -6,7 +6,7 @@ import dotc.core.Constants.Constant
 import dotc.core.Contexts._
 import dotc.core.Flags
 import dotc.core.NameOps._
-import dotc.core.Symbols.Symbol
+import dotc.core.Symbols.{defn, Symbol}
 import dotc.core.Types._
 import dotc.printing.ReplPrinter
 
@@ -29,6 +29,9 @@ import scala.util.Try
  * Ammonite can add to the commands to get the types of their values.
  */
 object ResultTypes {
+
+  /** What's printed in place of the values of erased definitions */
+  final val erasedPlaceholder = "<erased>"
 
   /** Must be the same as `ammonite.repl.FullReplAPI.printTypedFieldSeparator` */
   private final val fieldSeparator = "\u0000"
@@ -196,6 +199,38 @@ object ResultTypes {
       }
     }
 
+    /**
+     * Whether `value` references an erased definition, like `erased val x = ...`, or a val or
+     * given whose type extends `compiletime.Erased`
+     */
+    private def isErased(value: tpd.Tree)(using Context): Boolean =
+      value match {
+        case _: tpd.Ident | _: tpd.Select =>
+          Try(value.symbol.exists && value.symbol.is(Flags.Erased)).getOrElse(false)
+        case _ => false
+      }
+
+    /**
+     * The `value` and `custom` arguments of printTyped for an erased definition, that can't be
+     * referenced from code that runs: `???` and a placeholder, so that the value (passed by
+     * name) doesn't get evaluated.
+     */
+    private def erasedValueArgs(custom: tpd.Tree, span: dotc.util.Spans.Span)(using
+        Context
+    ): (tpd.Tree, tpd.Tree) = {
+      val value = tpd.ref(defn.Predef_undefined).withSpan(span)
+      val custom0 = custom match {
+        // `None`, rather than a placeholder like `<given>`
+        case _: tpd.Ident | _: tpd.Select =>
+          tpd.New(
+            defn.SomeClass.typeRef.appliedTo(defn.StringType),
+            List(tpd.Literal(Constant(erasedPlaceholder)))
+          ).withSpan(custom.span)
+        case _ => custom
+      }
+      (value, custom0)
+    }
+
     /** The literals to replace the empty `tpe` and `fields` arguments with */
     private def filledArgs(value: tpd.Tree, targ: tpd.Tree, tpe: tpd.Tree, fields: tpd.Tree)(using
         Context
@@ -220,8 +255,11 @@ object ResultTypes {
             )
             if isInternal(sel.symbol, "printTyped") &&
               isEmptyString(tpe) && isEmptyString(fields) =>
+          val (value0, custom0) =
+            if (isErased(value)) erasedValueArgs(custom, value.span)
+            else (transform(value), custom)
           val newArgs =
-            List(transform(value), ident, custom) ::: filledArgs(value, targ, tpe, fields)
+            List(value0, ident, custom0) ::: filledArgs(value, targ, tpe, fields)
           tpd.cpy.Apply(app)(fun, newArgs)
         case app @ tpd.Apply(
               fun @ tpd.TypeApply(sel, List(targ)),

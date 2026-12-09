@@ -671,6 +671,36 @@ object ImportTests extends TestSuite {
           res6: Int = 6
         """)
       }
+      test("erased") {
+        // Erased definitions can't be referenced by the code printing values
+        val minorOpt = check.scalaVersion.split('.') match {
+          case Array("3", minor, _*) => Some(minor.toInt)
+          case _ => None
+        }
+        if (!minorOpt.exists(_ >= 10)) "N/A"
+        else check.session("""
+          @ import scala.language.experimental.erasedDefinitions
+          import scala.language.experimental.erasedDefinitions
+
+          @ erased val e: Int = 3
+          e: Int = <erased>
+
+          @ class Ev extends compiletime.Erased
+          defined class Ev
+
+          @ def needsEv(n: Int)(using Ev) = n
+          defined function needsEv
+
+          @ given Ev = new Ev
+          given_Ev: Ev = <given>
+
+          @ val ev = new Ev
+          ev: Ev = <erased>
+
+          @ needsEv(2)
+          res6: Int = 2
+        """)
+      }
       test("deprecated") {
         // Scala 3.10 warns about imports of namedTuples, standard since 3.7. The warning is
         // only shown in the command the import is in, not in the ones it's carried over to.
