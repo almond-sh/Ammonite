@@ -49,6 +49,9 @@ jobs:
         run: |
           ./mill -i -j1 -k 'amm.repl[${{ matrix.binary-scala-version }}].test[${{ matrix.scala-version }}]'
           ./mill -i -j1 -k 'amm[${{ matrix.binary-scala-version }}].test[${{ matrix.scala-version }}]'
+      - name: Run on Java 8
+        if: startsWith(matrix.scala-version, '2.')
+        run: ./mill -i 'shell[${{ matrix.scala-version }}].java8Test'
 
   itest:
     needs: versions
