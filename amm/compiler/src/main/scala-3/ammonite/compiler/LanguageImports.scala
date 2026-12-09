@@ -1,10 +1,12 @@
 package ammonite.compiler
 
+import ammonite.compiler.internal.CompilerInternals
 import ammonite.util.{ImportData, Name}
 
 import dotty.tools.dotc
 import dotc.ast.untpd
-import dotc.core.Contexts.Context
+import dotc.core.Contexts.{ctx, Context}
+import dotc.util.SourceFile
 
 /**
  * Language imports (`import scala.language.experimental.captureChecking`,
@@ -58,5 +60,27 @@ object LanguageImports {
     tree match {
       case i: untpd.Import => untpd.languageImport(i.expr).isDefined
       case _ => false
+    }
+
+  /** Code enabling capture checking, along with the syntax that comes with it (`T^`, `->`, ...). */
+  val captureCheckingImport = "import scala.language.experimental.captureChecking"
+
+  /**
+   * Puts the language imports of `imports`, code like `import scala.language.experimental.{a, b}`,
+   * in effect in `ctx.compilationUnit`, like they would be if they were at the top of its code.
+   *
+   * Some of them change the way the code that follows them is parsed (capture checking,
+   * pure functions, source versions, ...), and dotty's parser keeps track of them in the
+   * compilation unit it parses. Code parsed on its own, like that of a single statement or
+   * cell, needs them in its unit when they come from earlier statements or cells. Having
+   * dotty's parser parse `imports` in that unit takes care of it, whatever the dotty version.
+   */
+  def enable(imports: String)(using Context): Unit =
+    if (imports.trim.nonEmpty) {
+      val source = SourceFile.virtual("<language-imports>", imports)
+      // These imports went through the compiler already, or their errors are reported
+      // when it compiles the code that has them
+      val localCtx = ctx.fresh.setReporter(Compiler.newStoreReporter()).withSource(source)
+      CompilerInternals.parserMaker.parser(source)(using localCtx).blockStatSeq(outermost = true)
     }
 }

@@ -605,6 +605,40 @@ object ImportTests extends TestSuite {
           n: Int = 2
         """)
       }
+      test("captureChecking") {
+        // Capture checking changes the way code is parsed (`Logger^`, `() ->{l} Unit`), in the
+        // commands that follow its import too
+        val minorOpt = check.scalaVersion.split('.') match {
+          case Array("3", minor, _*) => Some(minor.toInt)
+          case _ => None
+        }
+        if (!minorOpt.exists(_ >= 10)) "N/A"
+        else check.session("""
+          @ import language.experimental.captureChecking
+          import language.experimental.captureChecking
+
+          @ class Logger extends caps.SharedCapability { def log(s: String): Int = s.length }
+          defined class Logger
+
+          @ def lazyLog(l: Logger^, s: String): () ->{l} Int = () => l.log(s)
+          defined function lazyLog
+
+          @ def withLogger[T](op: Logger^ => T): T = op(new Logger)
+          defined function withLogger
+
+          @ val n = withLogger(l => lazyLog(l, "abc")())
+          n: Int = 3
+
+          @ withLogger(l => lazyLog(l, "abc"))
+          error: Capability `l` outlives its scope
+
+          @ def f(g: Int -> Int, l: Logger^) = l.log("") + g(1)
+          defined function f
+
+          @ val m = withLogger(l => f(_ + 1, l))
+          m: Int = 2
+        """)
+      }
       test("deprecated") {
         // Scala 3.10 warns about imports of namedTuples, standard since 3.7. The warning is
         // only shown in the command the import is in, not in the ones it's carried over to.

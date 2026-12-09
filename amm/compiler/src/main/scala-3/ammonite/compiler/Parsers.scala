@@ -53,6 +53,50 @@ class Parsers extends IParser {
     }
     reporter.hasErrors || !needsMore
 
+  private case class Parsed(
+    reporter: dotc.reporting.StoreReporter,
+    ctx: Context,
+    needsMore: Boolean,
+    stats: List[untpd.Tree]
+  )
+
+  /**
+   * Parses `code` on its own, as the statements of a cell or of a script block.
+   *
+   * Some language imports change the way code is parsed, like
+   * `import scala.language.experimental.captureChecking`, which makes the parser accept
+   * capture sets, like in `File^` or `() ->{f} Unit`. When they're in `code`, the parser takes
+   * them into account, but the ones of the previous cells or script blocks are still in effect
+   * in `code`, and we don't know about them here. So if `code` doesn't parse, we try again with
+   * capture checking enabled. That's enough to know where its statements start and end, and
+   * whether it's complete. If capture checking isn't actually enabled, the compiler reports
+   * the errors when compiling `code`, at the right positions.
+   */
+  private def parseCode(name: String, code: String, maybeIncomplete: Boolean): Parsed = {
+    def parse(languageImports: String) = {
+      given Context = initCtx
+      val reporter = Compiler.newStoreReporter()
+      val source   = SourceFile.virtual(name, code, maybeIncomplete = maybeIncomplete)
+      val unit     = CompilationUnit(source, mustExist = false)
+      val localCtx = ctx.fresh
+                        .setCompilationUnit(unit)
+                        .setReporter(reporter)
+      LanguageImports.enable(languageImports)(using localCtx)
+      var needsMore = false
+      val stats = reporter.withIncompleteHandler((_, _) => needsMore = true) {
+        parseStats(using localCtx)
+      }
+      Parsed(reporter, localCtx, needsMore, stats)
+    }
+    val parsed = parse("")
+    if (parsed.reporter.hasErrors) {
+      val withCaptureChecking = parse(LanguageImports.captureCheckingImport)
+      if (withCaptureChecking.reporter.hasErrors) parsed
+      else withCaptureChecking
+    }
+    else parsed
+  }
+
   private val BlockPat = """(?s)^\s*\{(.*)\}\s*$""".r
   private val OpenBlockPat = """^\s*\{""".r
 
@@ -78,21 +122,10 @@ class Parsers extends IParser {
       case _ => (code, OpenBlockPat.findPrefixMatchOf(code).nonEmpty)
     }
 
-    given Context = initCtx
-    def parse(code: String) = {
-      val reporter = Compiler.newStoreReporter()
-      val source   = SourceFile.virtual("<splitter>", code, maybeIncomplete = true)
-      val unit     = CompilationUnit(source, mustExist = false)
-      val localCtx = ctx.fresh
-                        .setCompilationUnit(unit)
-                        .setReporter(reporter)
-      var needsMore = false
-      val stats = reporter.withIncompleteHandler((_, _) => needsMore = true) {
-        parseStats(using localCtx)
-      }
-      (reporter, localCtx, needsMore, stats)
-    }
-    val (reporter, localCtx, needsMore, stats) = parse(code0)
+    def parse(code: String) =
+      parseCode("<splitter>", code, maybeIncomplete = true)
+    val Parsed(reporter, localCtx, needsMore, stats) = parse(code0)
+    given Context = localCtx
 
     // While a `{ ... }` block wrapping a multi-line command is being typed, its content is
     // parsed as a nested block, where things like `opaque type` aren't accepted, whereas they
@@ -102,8 +135,7 @@ class Parsers extends IParser {
     lazy val stillTypingBlock =
       ignoreIncomplete && reporter.hasErrors && isIncompleteBlock && {
         val content = OpenBlockPat.replaceFirstIn(code0, " ")
-        val (contentReporter, _, _, _) = parse(content)
-        !contentReporter.hasErrors
+        !parse(content).reporter.hasErrors
       }
 
     val nl = System.lineSeparator
@@ -126,7 +158,7 @@ class Parsers extends IParser {
       // `{ a }`, whose span doesn't include the outer braces. Make the statements start at
       // their first brace, rather than leave it in the previous one.
       val startIndices = {
-        val starts = stats.toArray.map(_.startPos(using localCtx).point)
+        val starts = stats.toArray.map(_.startPos.point)
         val prevEnds = 0 +: stats.toArray.map(_.span.end).dropRight(1)
         starts.zip(prevEnds).map {
           case (start, prevEnd) =>
@@ -190,17 +222,9 @@ class Parsers extends IParser {
 
   def importHooks(statement: String): (String, Seq[ImportTree]) = {
 
-    given Context = initCtx
-    val reporter = Compiler.newStoreReporter()
-    val source   = SourceFile.virtual("<import-hooks-parser>", statement, maybeIncomplete = true)
-    val unit     = CompilationUnit(source, mustExist = false)
-    val localCtx = ctx.fresh
-                      .setCompilationUnit(unit)
-                      .setReporter(reporter)
-    var needsMore = false
-    val stats = reporter.withIncompleteHandler((_, _) => needsMore = true) {
-      parseStats(using localCtx)
-    }
+    val Parsed(reporter, localCtx, needsMore, stats) =
+      parseCode("<import-hooks-parser>", statement, maybeIncomplete = true)
+    given Context = localCtx
 
     if (reporter.hasErrors || needsMore)
       (statement, Nil)
@@ -374,16 +398,11 @@ class Parsers extends IParser {
    * be static.
    */
   def isObjDef(code: String): Boolean = {
-    given Context = initCtx
-    val reporter = Compiler.newStoreReporter()
-    val source   = SourceFile.virtual("<obj-def-checker>", code)
-    val unit     = CompilationUnit(source, mustExist = false)
-    val localCtx = ctx.fresh
-                      .setCompilationUnit(unit)
-                      .setReporter(reporter)
-    val stats = scala.util.Try(parseStats(using localCtx)).toOption
-    !reporter.hasErrors && stats.exists { stats =>
-      stats.nonEmpty && stats.forall(_.isInstanceOf[untpd.ModuleDef])
+    val parsed = scala.util.Try(parseCode("<obj-def-checker>", code, maybeIncomplete = false))
+    parsed.toOption.exists { parsed =>
+      !parsed.reporter.hasErrors &&
+        parsed.stats.nonEmpty &&
+        parsed.stats.forall(_.isInstanceOf[untpd.ModuleDef])
     }
   }
 
