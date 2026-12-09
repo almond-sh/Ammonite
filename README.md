@@ -8,7 +8,7 @@ The original Ammonite repository has been deprecated (its original README is pre
 
 ### `//> using` Directives
 
-REPL commands and scripts support Scala CLI / Scala 3 style `//> using` directives at the top of a command or script (before code, alongside comments and shebangs). Directives are parsed by the standalone `ammonite-directives` module and work identically across Scala 2.12, 2.13, and 3.
+REPL commands and scripts support Scala CLI / Scala 3 style `//> using` directives at the top of a command or script (before code, alongside comments and shebangs). Directives are parsed by the zero-dependency `ammonite.directives` parser, which `ammonite-repl` ships for every Scala version (it is also published on its own for Scala 3, as `ammonite-directives`), and work identically across Scala 2.12, 2.13, and 3.
 
 ```scala
 //> using repository jitpack
@@ -184,7 +184,7 @@ Ammonite supports Scala 3 LTS (`3.3.9`), `3.9.0`, and `3.10.1` across both the R
 
 Releases and `main`-branch snapshots are published to Maven Central (and mirrored to GitHub Packages) under organization **`sh.almond.ammonite`**.
 
-Every module is published **once per binary Scala version** (`_2.12`, `_2.13`, `_3`) rather than once per Scala patch release (except `ammonite-debug-adapter`, which is published for `_2.13` only). `ammonite-compiler` bundles patch-version-specific compiler internals and selects the matching implementation at runtime based on the Scala compiler on the classpath.
+Every module is published **once per binary Scala version** (`_2.12`, `_2.13`, `_3`) rather than once per Scala patch release (except `ammonite-debug-adapter`, which is published for `_2.13` only, and `ammonite-directives`, which is published for `_3` only). `ammonite-compiler` bundles patch-version-specific compiler internals and selects the matching implementation at runtime based on the Scala compiler on the classpath.
 
 `ammonite` does not depend transitively on `ammonite-compiler`. When embedding Ammonite, add `sh.almond.ammonite::ammonite` (or `ammonite-repl`), `sh.almond.ammonite::ammonite-compiler`, and the Scala compiler version you want to run.
 
@@ -194,12 +194,9 @@ Every module is published **once per binary Scala version** (`_2.12`, `_2.13`, `
 | --- | --- | --- |
 | `ammonite` | `_2.12`, `_2.13`, `_3` | Main CLI entry point (`ammonite.AmmoniteMain`) and script runner |
 | `ammonite-compiler` | `_2.12`, `_2.13`, `_3` | Scala compiler integration, preprocessor, and completer |
-| `ammonite-repl` | `_2.12`, `_2.13`, `_3` | REPL, interpreter, runtime, directive hooks, and in-REPL BSP server |
-| `ammonite-repl-api` | `_2.12`, `_2.13`, `_3` | Public `InterpAPI`, `ReplAPI`, and `DebuggerAPI` interfaces |
-| `ammonite-util` | `_2.12`, `_2.13`, `_3` | Shared utilities, colors, and model types |
-| `ammonite-terminal` | `_2.12`, `_2.13`, `_3` | Interactive terminal front-end |
-| `ammonite-directives` | `_2.12`, `_2.13`, `_3` | Zero-dependency `//> using` directive parser (Java 8 compatible even on Scala 3) |
-| `ammonite-debugger` | `_2.12`, `_2.13`, `_3` | In-session debugger, DAP client, and JDWP management |
+| `ammonite-repl` | `_2.12`, `_2.13`, `_3` | REPL, interpreter, runtime, directive hooks, and in-REPL BSP server, along with the interactive terminal front-end (`ammonite.terminal`), the `//> using` directive parser (`ammonite.directives`), and the in-session debugger, DAP client, and JDWP management (`ammonite.debugger`) |
+| `ammonite-repl-api` | `_2.12`, `_2.13`, `_3` | Public `InterpAPI`, `ReplAPI`, and `DebuggerAPI` interfaces, along with shared utilities, colors, and model types (`ammonite.util`) |
+| `ammonite-directives` | `_3` | The zero-dependency `//> using` directive parser on its own (Java 8 compatible), for tools that don't depend on the rest of Ammonite |
 | `ammonite-debug-adapter` | `_2.13` | `scala-debug-adapter` wrapper loaded dynamically in its own classloader |
 
 ### Supported Scala & Java Versions

@@ -785,6 +785,50 @@ trait AmmModule extends AmmInternalModule with SonatypeCentralPublishModule with
     else super.docSources()
   }
 }
+/**
+ * Ships the classes and dependencies of unpublished modules as its own.
+ *
+ * The modules of [[foldedModules]] aren't published: their classes and resources are added to
+ * our local compile class path - which puts them in our JAR, and on the compile and run class
+ * paths of the modules depending on us -, their sources to our source JAR, and their
+ * dependencies to ours, in our POM in particular.
+ *
+ * The modules they depend on are expected to be among our `moduleDeps`.
+ */
+trait FoldedModules extends JavaModule {
+  def foldedModules: Seq[JavaModule]
+
+  def compileModuleDeps: Seq[JavaModule] = super.compileModuleDeps ++ foldedModules
+
+  def localCompileClasspath: T[Seq[PathRef]] = Task {
+    super.localCompileClasspath() ++
+      Task.traverse(foldedModules)(_.localRunClasspath)().flatten
+  }
+
+  // Added here rather than to mvnDeps, so that modules can keep defining the latter with
+  // super.mvnDeps() ++ ..., and so that we can leave out the dependencies they already have
+  def mandatoryMvnDeps: T[Seq[Dep]] = Task {
+    val mvnDeps0 = mvnDeps().toSet
+    super.mandatoryMvnDeps() ++
+      Task.traverse(foldedModules)(_.mvnDeps)().flatten.distinct.filterNot(mvnDeps0)
+  }
+
+  def sourceJar: T[PathRef] = Task {
+    val foldedSources = Task.traverse(foldedModules) { mod =>
+      Task.Anon(mod.allSources() ++ mod.resources() ++ mod.compileResources())
+    }().flatten
+    PathRef(
+      mill.util.Jvm.createJar(
+        Task.dest / "out.jar",
+        (allSources() ++ resources() ++ compileResources() ++ foldedSources)
+          .map(_.path)
+          .filter(os.exists),
+        manifest()
+      )
+    )
+  }
+}
+
 trait AmmDependenciesResourceFileModule extends JavaModule {
   def dependencyResourceFileName: String
   def dependencyFileResources: T[Seq[PathRef]] = Task {
@@ -809,9 +853,14 @@ trait AmmDependenciesResourceFileModule extends JavaModule {
   def resources: T[Seq[PathRef]] = super.resources() ++ dependencyFileResources()
 }
 
+/**
+ * The JLine re-implementation of the REPL, for its readline-style editing.
+ *
+ * Not published: [[amm.repl]] ships its classes and dependencies (see [[FoldedModules]]).
+ */
 object terminal extends Cross[TerminalModule](binCrossScalaVersions)
     with ShortCrossNames[TerminalModule]
-trait TerminalModule extends AmmModule {
+trait TerminalModule extends AmmInternalModule {
   def usesJava8InternalApis: Boolean = true // sun.misc.Signal, in ConsoleDim
   def mvnDeps: T[Seq[Dep]] = Task {
     super.mvnDeps() ++ Seq(
@@ -826,10 +875,16 @@ trait TerminalModule extends AmmModule {
 
 object amm extends Cross[MainModule](binCrossScalaVersions)
     with ShortCrossNames[MainModule] {
+  /**
+   * Basic data-structures and logic common throughout the codebase, along with
+   * `ammonite.compiler.iface`, the abstract compiler API.
+   *
+   * Not published: [[amm.repl.api]] ships its classes and dependencies (see [[FoldedModules]]).
+   */
   object util extends Cross[UtilModule](binCrossScalaVersions)
       with ShortCrossNames[UtilModule]
-  trait UtilModule extends AmmModule {
-    def moduleDeps: Seq[PublishModule] = Seq()
+  trait UtilModule extends AmmInternalModule {
+    def moduleDeps: Seq[JavaModule] = Seq()
     def mvnDeps: T[Seq[Dep]] = Task {
       super.mvnDeps() ++ Seq(
         Deps.scalaCollectionCompat,
@@ -845,11 +900,13 @@ object amm extends Cross[MainModule](binCrossScalaVersions)
    * The debugger of Ammonite sessions (the REPL, Almond kernels, …), that runs in the JVM of
    * the session itself: talks DAP to scala-debug-adapter (see [[amm.`debug-adapter`]]), loaded
    * at run time in a class loader of its own, and attached to the JDWP agent of that JVM.
+   *
+   * Not published: [[amm.repl]] ships its classes and dependencies (see [[FoldedModules]]).
    */
   object debugger extends Cross[DebuggerModule](binCrossScalaVersions)
       with ShortCrossNames[DebuggerModule]
-  trait DebuggerModule extends AmmModule {
-    def moduleDeps: Seq[PublishModule] = Seq()
+  trait DebuggerModule extends AmmInternalModule {
+    def moduleDeps: Seq[JavaModule] = Seq()
     def mvnDeps: T[Seq[Dep]] = Task {
       super.mvnDeps() ++ Seq(
         Deps.coursierInterface,
@@ -886,13 +943,27 @@ object amm extends Cross[MainModule](binCrossScalaVersions)
    * published for recent Scala 3 versions. Depends on nothing but the Scala standard library,
    * so that tools that don't depend on the rest of Ammonite (like the almond launcher) can
    * parse directives the same way.
+   *
+   * Not published as is: [[amm.repl]] ships its classes for every Scala version (see
+   * [[FoldedModules]]), and [[amm.directives.published]] publishes them on their own, for
+   * Scala 3 only, for these tools.
    */
   object directives extends Cross[DirectivesModule](binCrossScalaVersions)
-      with ShortCrossNames[DirectivesModule]
-  trait DirectivesModule extends AmmModule {
-    def moduleDeps: Seq[PublishModule] = Seq()
-    // for tools still running on Java 8 (like the almond launcher), even with Scala 3, unlike
-    // the rest of Ammonite
+      with ShortCrossNames[DirectivesModule] {
+
+    /** `ammonite-directives`, the classes of [[amm.directives]] for Scala 3, on their own */
+    object published extends Cross[PublishedDirectivesModule](Seq(scala3Lts))
+        with ShortCrossNames[PublishedDirectivesModule]
+    trait PublishedDirectivesModule extends AmmModule with FoldedModules {
+      def artifactName: T[String] = "ammonite-directives"
+      def moduleDeps: Seq[PublishModule] = Seq()
+      def foldedModules: Seq[JavaModule] = Seq(amm.directives())
+      def sources: T[Seq[PathRef]] = Task { Seq.empty[PathRef] }
+    }
+  }
+  trait DirectivesModule extends AmmInternalModule {
+    def moduleDeps: Seq[JavaModule] = Seq()
+    // so that it runs on all the JVMs Scala 3.3 runs on, unlike the rest of Ammonite for Scala 3
     def releaseVersion: T[String] = "8"
     // its tests are written in Scala 3 (and only compiled for it, from src/test/scala-3)
     object test extends CrossSbtTests with TestModule.Junit4
@@ -948,8 +1019,7 @@ object amm extends Cross[MainModule](binCrossScalaVersions)
   }
   trait CompilerModule extends AmmModule {
     def supports3 = true
-    def moduleDeps: Seq[PublishModule] =
-      Seq(amm.util(), amm.repl.api())
+    def moduleDeps: Seq[PublishModule] = Seq(amm.repl.api())
     def mvnDeps: T[Seq[Dep]] = Task {
       val scalaSpecificDeps =
         if (isScala2())
@@ -1027,9 +1097,11 @@ object amm extends Cross[MainModule](binCrossScalaVersions)
     object api extends Cross[ReplApiModule](binCrossScalaVersions)
         with ShortCrossNames[ReplApiModule]
     trait ReplApiModule extends AmmModule
+        with FoldedModules
         with AmmDependenciesResourceFileModule {
       def dependencyResourceFileName = "amm-dependencies.txt"
-      def moduleDeps: Seq[PublishModule] = Seq(amm.util())
+      def moduleDeps: Seq[PublishModule] = Seq()
+      def foldedModules: Seq[JavaModule] = Seq(amm.util())
       def mvnDeps: T[Seq[Dep]] = super.mvnDeps() ++ Seq(
         Deps.geny,
         Deps.coursierInterface
@@ -1068,12 +1140,11 @@ object amm extends Cross[MainModule](binCrossScalaVersions)
     }
 
   }
-  trait ReplModule extends AmmModule {
+  trait ReplModule extends AmmModule with FoldedModules {
     def usesJava8InternalApis: Boolean = true // sun.misc.Signal, in Signaller
-    def moduleDeps: Seq[PublishModule] = Seq(
-      amm.util(),
+    def moduleDeps: Seq[PublishModule] = Seq(amm.repl.api())
+    def foldedModules: Seq[JavaModule] = Seq(
       amm.directives(),
-      amm.repl.api(),
       amm.debugger(),
       terminal()
     )
@@ -1198,8 +1269,6 @@ trait MainModule extends AmmModule {
   def mainClass: T[Option[String]] = Some("ammonite.AmmoniteMain")
   def artifactName = "ammonite"
   def moduleDeps: Seq[PublishModule] = Seq(
-    terminal(),
-    amm.util(),
     amm.repl.api(),
     amm.repl()
   )

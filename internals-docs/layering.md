@@ -20,6 +20,13 @@ modularized into submodules to help maintain the layering, and e.g. avoid
 accidental use of unnecessary APIs (and paying their classloading/initialization
 cost) in the core codepaths.
 
+Not all of these modules are published: `amm/util` is shipped in the JAR of
+`amm/repl/api`, and `terminal`, `amm/debugger` and `amm/directives` in the
+JAR of `amm/repl`, which also take over their dependencies (see
+`FoldedModules` in `build.mill`). `amm/directives` also has its classes
+published on their own for Scala 3 (`ammonite-directives_3`), for tools that
+don't depend on the rest of Ammonite, like the Almond launcher.
+
 - `amm/util`: basic data-structures and logic common throughout the codebase,
   along with `ammonite.compiler.iface`, the abstract compiler API
   (`Compiler`, `CompilerBuilder`, `Parser`, `Preprocessor`, `CodeWrapper`)
@@ -118,7 +125,7 @@ Cross-publishing
 
 Every module is published once per *binary* Scala version - `ammonite_3`,
 `ammonite-repl_2.13`, `ammonite-compiler_2.12`, … A newly supported Scala
-version costs no new module at all, and the whole project publishes 47 of them
+version costs no new module at all, and the whole project publishes 14 of them
 rather than the 262 it once did.
 
 That is not free for `amm/compiler`, the one module compiled against compiler
