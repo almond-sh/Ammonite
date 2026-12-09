@@ -35,9 +35,9 @@ class Preprocessor(
    * (code like `import scala.language.experimental.captureChecking`) in effect, like they are
    * when the compiler compiles it.
    *
-   * If it doesn't parse, it's tried again with capture checking enabled, like [[Parsers]]
-   * does when splitting the code in statements: if that works, the compiler reports the
-   * errors itself when compiling the code, at the right positions.
+   * If it doesn't parse, it's tried again with all the language features affecting parsing
+   * enabled, like [[Parsers]] does when splitting the code in statements: if that works, the
+   * compiler reports the errors itself when compiling the code, at the right positions.
    */
   private def parse(
     source: String,
@@ -49,10 +49,10 @@ class Preprocessor(
       // A compilation unit of its own, that parsing language imports can write to
       // (source version, capture checking, ...)
       val parseCtx0 = ctx.fresh.setReporter(reporter)
-      val parseCtx = parseCtx0
+      val unitCtx = parseCtx0
         .setCompilationUnit(CompilationUnit(sourceFile, mustExist = false)(using parseCtx0))
         .withSource(sourceFile)
-      LanguageImports.enable(languageImports)(using parseCtx)
+      val parseCtx = LanguageImports.enable(languageImports)(using unitCtx)
       val parser = CompilerInternals.parserMaker.parser(sourceFile)(using parseCtx)
       val stats = parser.blockStatSeq(outermost = true)
       parser.accept(Tokens.EOF)
@@ -67,7 +67,7 @@ class Preprocessor(
     }
     doParse(languageImports).left.flatMap { errors =>
       val nl = System.lineSeparator()
-      doParse(languageImports + nl + LanguageImports.captureCheckingImport)
+      doParse(languageImports + nl + LanguageImports.parsingFeatures)
         .left.map(_ => errors)
     }
   }

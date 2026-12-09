@@ -6,6 +6,7 @@ import ammonite.util.{ImportData, Name}
 import dotty.tools.dotc
 import dotc.ast.untpd
 import dotc.core.Contexts.{ctx, Context}
+import dotc.core.Symbols.NoSymbol
 import dotc.util.SourceFile
 
 /**
@@ -62,25 +63,48 @@ object LanguageImports {
       case _ => false
     }
 
-  /** Code enabling capture checking, along with the syntax that comes with it (`T^`, `->`, ...). */
-  val captureCheckingImport = "import scala.language.experimental.captureChecking"
+  /**
+   * Code enabling the language features that change the way code is parsed, like capture
+   * checking (`T^`, `->`, `update def`, ...), `tracked` parameters, or multiple spreads in
+   * calls.
+   *
+   * Feature names unknown to the compiler (which may be an older one) are fine here: the
+   * parser doesn't check them.
+   */
+  val parsingFeatures: String =
+    Seq(
+      "import scala.language.postfixOps",
+      "import scala.language.experimental.{captureChecking, erasedDefinitions, " +
+        "methodBlockEndMarkers, modularity, multiSpreads, relaxedLambdaSyntax, subCases}"
+    ).mkString(System.lineSeparator())
 
   /**
-   * Puts the language imports of `imports`, code like `import scala.language.experimental.{a, b}`,
-   * in effect in `ctx.compilationUnit`, like they would be if they were at the top of its code.
+   * A context in which the language imports of `imports`, code like
+   * `import scala.language.experimental.{a, b}`, are in effect, like they would be in code
+   * following them.
    *
-   * Some of them change the way the code that follows them is parsed (capture checking,
-   * pure functions, source versions, ...), and dotty's parser keeps track of them in the
-   * compilation unit it parses. Code parsed on its own, like that of a single statement or
-   * cell, needs them in its unit when they come from earlier statements or cells. Having
-   * dotty's parser parse `imports` in that unit takes care of it, whatever the dotty version.
+   * Some language imports change the way the code that follows them is parsed (capture
+   * checking, `modularity`, source versions, ...). Code parsed on its own, like that of a
+   * single statement or cell, needs those of earlier statements or cells. Dotty's parser keeps
+   * track of them itself, in `ctx.compilationUnit` for some of them, and in the import
+   * context of its scanner for the others. Having it parse `imports` takes care of both,
+   * whatever the dotty version: the compilation unit of `ctx` gets updated, and the returned
+   * context, derived from `ctx`, has the imports. Parse code with the returned context.
    */
-  def enable(imports: String)(using Context): Unit =
-    if (imports.trim.nonEmpty) {
+  def enable(imports: String)(using Context): Context =
+    if (imports.trim.isEmpty) ctx
+    else {
       val source = SourceFile.virtual("<language-imports>", imports)
       // These imports went through the compiler already, or their errors are reported
       // when it compiles the code that has them
       val localCtx = ctx.fresh.setReporter(Compiler.newStoreReporter()).withSource(source)
-      CompilerInternals.parserMaker.parser(source)(using localCtx).blockStatSeq(outermost = true)
+      val parser = CompilerInternals.parserMaker.parser(source)(using localCtx)
+      val stats = parser.blockStatSeq(outermost = true)
+      // Like the parser does for the language imports it parses (see Parser.mkImport)
+      stats.foldLeft(ctx) {
+        case (c, imp: untpd.Import) if untpd.languageImport(imp.expr).isDefined =>
+          c.importContext(imp, NoSymbol)
+        case (c, _) => c
+      }
     }
 }

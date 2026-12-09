@@ -63,14 +63,15 @@ class Parsers extends IParser {
   /**
    * Parses `code` on its own, as the statements of a cell or of a script block.
    *
-   * Some language imports change the way code is parsed, like
-   * `import scala.language.experimental.captureChecking`, which makes the parser accept
-   * capture sets, like in `File^` or `() ->{f} Unit`. When they're in `code`, the parser takes
-   * them into account, but the ones of the previous cells or script blocks are still in effect
-   * in `code`, and we don't know about them here. So if `code` doesn't parse, we try again with
-   * capture checking enabled. That's enough to know where its statements start and end, and
-   * whether it's complete. If capture checking isn't actually enabled, the compiler reports
-   * the errors when compiling `code`, at the right positions.
+   * Some language features change the way code is parsed, like capture checking
+   * (`import scala.language.experimental.captureChecking`), which makes the parser accept
+   * capture sets, like in `File^` or `() ->{f} Unit`. When their imports are in `code`, the
+   * parser takes them into account, but those of the previous cells or script blocks are still
+   * in effect in `code`, and we don't know about them here, nor about the compiler options
+   * enabling some of them. So if `code` doesn't parse, we try again with all of those features
+   * enabled. That's enough to know where its statements start and end, and whether it's
+   * complete. If they aren't actually enabled, the compiler reports the errors when compiling
+   * `code`, at the right positions.
    */
   private def parseCode(name: String, code: String, maybeIncomplete: Boolean): Parsed = {
     def parse(languageImports: String) = {
@@ -78,10 +79,10 @@ class Parsers extends IParser {
       val reporter = Compiler.newStoreReporter()
       val source   = SourceFile.virtual(name, code, maybeIncomplete = maybeIncomplete)
       val unit     = CompilationUnit(source, mustExist = false)
-      val localCtx = ctx.fresh
+      val unitCtx  = ctx.fresh
                         .setCompilationUnit(unit)
                         .setReporter(reporter)
-      LanguageImports.enable(languageImports)(using localCtx)
+      val localCtx = LanguageImports.enable(languageImports)(using unitCtx)
       var needsMore = false
       val stats = reporter.withIncompleteHandler((_, _) => needsMore = true) {
         parseStats(using localCtx)
@@ -90,9 +91,9 @@ class Parsers extends IParser {
     }
     val parsed = parse("")
     if (parsed.reporter.hasErrors) {
-      val withCaptureChecking = parse(LanguageImports.captureCheckingImport)
-      if (withCaptureChecking.reporter.hasErrors) parsed
-      else withCaptureChecking
+      val withParsingFeatures = parse(LanguageImports.parsingFeatures)
+      if (withParsingFeatures.reporter.hasErrors) parsed
+      else withParsingFeatures
     }
     else parsed
   }

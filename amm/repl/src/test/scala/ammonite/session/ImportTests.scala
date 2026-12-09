@@ -639,6 +639,38 @@ object ImportTests extends TestSuite {
           m: Int = 2
         """)
       }
+      test("parsing") {
+        // Like capture checking, other language features change the way code is parsed, but
+        // the parser keeps track of them differently
+        val minorOpt = check.scalaVersion.split('.') match {
+          case Array("3", minor, _*) => Some(minor.toInt)
+          case _ => None
+        }
+        if (!minorOpt.exists(_ >= 10)) "N/A"
+        else check.session("""
+          @ import scala.language.experimental.{modularity, multiSpreads}
+          import scala.language.experimental.{modularity, multiSpreads}
+
+          @ class C(tracked val n: Int)
+          defined class C
+
+          @ val c = C(2)
+          c: C{val n: 2} = ?
+
+          @ val m: 2 = c.n
+          m: 2 = 2
+
+          @ def sum(xs: Int*) = xs.sum
+          defined function sum
+
+          @ val a = Seq(1, 2); val b = Seq(3)
+          a: Seq[Int] = List(1, 2)
+          b: Seq[Int] = List(3)
+
+          @ sum(a*, b*)
+          res6: Int = 6
+        """)
+      }
       test("deprecated") {
         // Scala 3.10 warns about imports of namedTuples, standard since 3.7. The warning is
         // only shown in the command the import is in, not in the ones it's carried over to.
