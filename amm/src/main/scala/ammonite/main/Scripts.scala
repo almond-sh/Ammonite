@@ -19,7 +19,11 @@ object Scripts {
   ) = {
     interp.watch(path)
     val (pkg, wrapper) = Util.pathToPackageWrapper(Seq(), (path relativeTo wd).toNIO)
-    val genRoutesCode = "mainargs.ParserForMethods[$routesOuter.type]($routesOuter)"
+    // The type argument of ParserForMethods is inferred from the result type, rather than
+    // passed explicitly: with an explicit `$routesOuter.type`, Scala 3 capture checking
+    // (enabled in the whole script by `import language.experimental.captureChecking`) rejects
+    // the code the macro generates, when the wrapper is an object.
+    val genRoutesCode = "mainargs.ParserForMethods($routesOuter)"
 
     for {
       scriptTxt <-
@@ -49,7 +53,7 @@ object Scripts {
              |    def read(strs: scala.Seq[String]) =
              |      scala.Right(java.nio.file.Paths.get(strs.last).toAbsolutePath.normalize())
              |  }
-             |  def apply() = $genRoutesCode
+             |  def apply(): mainargs.ParserForMethods[$$routesOuter.type] = $genRoutesCode
              |}
           """.stripMargin
         ),
