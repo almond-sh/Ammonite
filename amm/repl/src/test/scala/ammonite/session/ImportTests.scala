@@ -639,6 +639,91 @@ object ImportTests extends TestSuite {
           m: Int = 2
         """)
       }
+      test("captureCheckingValues") {
+        // Capture checking exempts the definitions of the REPL from some of its checks, which
+        // would otherwise require explicit types and uses clauses everywhere, and prevent
+        // cells from keeping capabilities in vals altogether
+        val minorOpt = check.scalaVersion.split('.') match {
+          case Array("3", minor, _*) => Some(minor.toInt)
+          case _ => None
+        }
+        if (!minorOpt.exists(_ >= 10)) "N/A"
+        else check.session("""
+          @ import language.experimental.captureChecking
+          import language.experimental.captureChecking
+
+          @ class Logger extends caps.SharedCapability { def log(s: String): Int = s.length }
+          defined class Logger
+
+          @ val l = new Logger
+          l: Logger = ?
+
+          @ def f(x: Logger^): () ->{x} Int = () => x.log("abc")
+          defined function f
+
+          @ val g = f(l)
+          g: () ->{l} Int = ?
+
+          @ g()
+          res5: Int = 3
+
+          @ class Foo { def m() = l.log("ab") }
+          defined class Foo
+
+          @ new Foo().m()
+          res7: Int = 2
+
+          @ class Bar(val lg: Logger) { def m() = lg.log("a") }
+          defined class Bar
+
+          @ val b = Bar(l)
+          b: Bar = ?
+
+          @ b.m()
+          res10: Int = 1
+
+          @ def withLogger[T](op: Logger^ => T): T = op(new Logger)
+          defined function withLogger
+
+          @ val leaked = withLogger(l2 => () => l2.log("leak"))
+          error: Capability `l2` outlives its scope
+        """)
+      }
+      test("separationChecking") {
+        val minorOpt = check.scalaVersion.split('.') match {
+          case Array("3", minor, _*) => Some(minor.toInt)
+          case _ => None
+        }
+        if (!minorOpt.exists(_ >= 10)) "N/A"
+        else check.session("""
+          @ import language.experimental.separationChecking
+          import language.experimental.separationChecking
+
+          @ class Ref(init: Int) extends caps.Mutable {
+          @   private var v = init
+          @   def get: Int = v
+          @   update def set(x: Int): Unit = v = x
+          @ }
+          defined class Ref
+
+          @ def swap(a: Ref^, b: Ref^): Unit = { val t = a.get; a.set(b.get); b.set(t) }
+          defined function swap
+
+          @ val x = Ref(1)
+          x: Ref = ?
+
+          @ val y = Ref(2)
+          y: Ref = ?
+
+          @ swap(x, y)
+
+          @ val xy = (x.get, y.get)
+          xy: (Int, Int) = (2, 1)
+
+          @ swap(x, x)
+          error: Separation failure
+        """)
+      }
       test("parsing") {
         // Like capture checking, other language features change the way code is parsed, but
         // the parser keeps track of them differently

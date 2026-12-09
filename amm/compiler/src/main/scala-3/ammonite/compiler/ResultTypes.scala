@@ -6,7 +6,8 @@ import dotc.core.Constants.Constant
 import dotc.core.Contexts._
 import dotc.core.Flags
 import dotc.core.NameOps._
-import dotc.core.Symbols.{defn, Symbol}
+import dotc.config.Feature
+import dotc.core.Symbols.{defn, getModuleIfDefined, NoSymbol, Symbol}
 import dotc.core.Types._
 import dotc.printing.ReplPrinter
 
@@ -231,6 +232,45 @@ object ResultTypes {
       (value, custom0)
     }
 
+    private def capsUnsafeMethod(name: String)(using Context): Option[Symbol] =
+      Try {
+        val unsafe = getModuleIfDefined("scala.caps.unsafe")
+        if (unsafe.exists) unsafe.requiredMethod(name) else NoSymbol
+      }.toOption.filter(_.exists)
+
+    /**
+     * The `fun` (`printTyped[T]` or `renderedType[T]`) and `value` arguments to pass the value
+     * to print with, when capture checking is enabled.
+     *
+     * The code of the REPL API isn't capture checked, so that the by-name parameter `value`
+     * of these methods is seen as pure: it can't be passed capabilities, like `logger` after
+     * `val logger = new Logger`. And capture checking adds capture sets to their inferred type
+     * argument, that the `ClassTag` the compiler synthesized for it before then doesn't have.
+     * So we make the type argument explicit, as capture checking leaves explicit types alone,
+     * and pass the value through `caps.unsafe.unsafeDiscardUses` and
+     * `caps.unsafe.unsafeAssumePure`: what our code printing it uses of it is irrelevant to the
+     * user code.
+     */
+    private def forCaptureChecking(fun: tpd.TypeApply, targ: tpd.Tree, value: tpd.Tree)(using
+        Context
+    ): (tpd.Tree, tpd.Tree) =
+      if (!Try(Feature.ccEnabled).getOrElse(false)) (fun, value)
+      else {
+        import tpd.TreeOps
+        val explicitTarg = tpd.TypeTree(targ.tpe, inferred = false).withSpan(targ.span)
+        val fun0 = tpd.cpy.TypeApply(fun)(fun.fun, List(explicitTarg))
+        val value0 = Seq("unsafeDiscardUses", "unsafeAssumePure").foldLeft(value) { (v, name) =>
+          capsUnsafeMethod(name) match {
+            case Some(method) if name == "unsafeAssumePure" =>
+              tpd.ref(method).appliedToType(targ.tpe).appliedTo(v).withSpan(value.span)
+            case Some(method) =>
+              tpd.ref(method).appliedTo(v).withSpan(value.span)
+            case None => v
+          }
+        }
+        (fun0, value0)
+      }
+
     /** The literals to replace the empty `tpe` and `fields` arguments with */
     private def filledArgs(value: tpd.Tree, targ: tpd.Tree, tpe: tpd.Tree, fields: tpd.Tree)(using
         Context
@@ -258,17 +298,19 @@ object ResultTypes {
           val (value0, custom0) =
             if (isErased(value)) erasedValueArgs(custom, value.span)
             else (transform(value), custom)
+          val (fun1, value1) = forCaptureChecking(fun, targ, value0)
           val newArgs =
-            List(value0, ident, custom0) ::: filledArgs(value, targ, tpe, fields)
-          tpd.cpy.Apply(app)(fun, newArgs)
+            List(value1, ident, custom0) ::: filledArgs(value, targ, tpe, fields)
+          tpd.cpy.Apply(app)(fun1, newArgs)
         case app @ tpd.Apply(
               fun @ tpd.TypeApply(sel, List(targ)),
               List(value, tpe, fields)
             )
             if isInternal(sel.symbol, "renderedType") &&
               isEmptyString(tpe) && isEmptyString(fields) =>
-          val newArgs = transform(value) :: filledArgs(value, targ, tpe, fields)
-          tpd.cpy.Apply(app)(fun, newArgs)
+          val (fun1, value1) = forCaptureChecking(fun, targ, transform(value))
+          val newArgs = value1 :: filledArgs(value, targ, tpe, fields)
+          tpd.cpy.Apply(app)(fun1, newArgs)
         case _ =>
           super.transform(tree)
       }

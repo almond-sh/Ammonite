@@ -85,6 +85,7 @@ object MainTests extends TestSuite {
           val evaled = exec("CaptureChecking.sc", "--count", "2")
           assert(evaled.success)
           assert(evaled.out.contains("log: count=2"))
+          assert(evaled.out.contains("log: done"))
         }
       }
       test("deprecatedLanguageImportWarnsOnce") {
