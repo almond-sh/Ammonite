@@ -30,26 +30,46 @@ class Preprocessor(
    */
   private case class Expanded(code: String, printer: Seq[String], hoisted: Seq[String] = Nil)
 
-  private def parse(source: String): Either[Seq[String], List[untpd.Tree]] = {
-    val reporter = Compiler.newStoreReporter()
-    val sourceFile = SourceFile.virtual("foo", source)
-    // A compilation unit of its own, that parsing language imports can write to
-    // (source version, capture checking, ...)
-    val parseCtx0 = ctx.fresh.setReporter(reporter)
-    val parseCtx = parseCtx0
-      .setCompilationUnit(CompilationUnit(sourceFile, mustExist = false)(using parseCtx0))
-      .withSource(sourceFile)
-    val parser = CompilerInternals.parserMaker.parser(sourceFile)(using parseCtx)
-    val stats = parser.blockStatSeq(outermost = true)
-    parser.accept(Tokens.EOF)
-    if (reporter.hasErrors) {
-      val errorsStr = reporter
-        .allErrors
-        // .map(rendering.formatError)
-        .map(e => scala.util.Try(e.msg.toString).toOption.getOrElse("???"))
-      Left(errorsStr)
-    } else
-      Right(stats)
+  /**
+   * Parses `source`, the code of a statement, with the language imports of `languageImports`
+   * (code like `import scala.language.experimental.captureChecking`) in effect, like they are
+   * when the compiler compiles it.
+   *
+   * If it doesn't parse, it's tried again with all the language features affecting parsing
+   * enabled, like [[Parsers]] does when splitting the code in statements: if that works, the
+   * compiler reports the errors itself when compiling the code, at the right positions.
+   */
+  private def parse(
+    source: String,
+    languageImports: String
+  ): Either[Seq[String], List[untpd.Tree]] = {
+    def doParse(languageImports: String) = {
+      val reporter = Compiler.newStoreReporter()
+      val sourceFile = SourceFile.virtual("foo", source)
+      // A compilation unit of its own, that parsing language imports can write to
+      // (source version, capture checking, ...)
+      val parseCtx0 = ctx.fresh.setReporter(reporter)
+      val unitCtx = parseCtx0
+        .setCompilationUnit(CompilationUnit(sourceFile, mustExist = false)(using parseCtx0))
+        .withSource(sourceFile)
+      val parseCtx = LanguageImports.enable(languageImports)(using unitCtx)
+      val parser = CompilerInternals.parserMaker.parser(sourceFile)(using parseCtx)
+      val stats = parser.blockStatSeq(outermost = true)
+      parser.accept(Tokens.EOF)
+      if (reporter.hasErrors) {
+        val errorsStr = reporter
+          .allErrors
+          // .map(rendering.formatError)
+          .map(e => scala.util.Try(e.msg.toString).toOption.getOrElse("???"))
+        Left(errorsStr)
+      } else
+        Right(stats)
+    }
+    doParse(languageImports).left.flatMap { errors =>
+      val nl = System.lineSeparator()
+      doParse(languageImports + nl + LanguageImports.parsingFeatures)
+        .left.map(_ => errors)
+    }
   }
 
   def transform(
@@ -68,13 +88,14 @@ class Preprocessor(
 
     // println(s"transformOrNull(${stmts.toSeq})")
 
-    expandStatements(stmts, resultIndex, skipEmpty).map {
+    // Language imports go at the top level of the generated code, rather than in the
+    // wrapper the code wrapper puts the other ones in
+    val (languageImports, otherImports) =
+      imports.value.partition(LanguageImports.isPersistentLanguageImport)
+
+    expandStatements(stmts, resultIndex, skipEmpty, Imports(languageImports).toString).map {
       case Expanded(code, printer, hoisted) =>
         val userCode = leadingSpaces + code
-        // Language imports go at the top level of the generated code, rather than in the
-        // wrapper the code wrapper puts the other ones in
-        val (languageImports, otherImports) =
-          imports.value.partition(LanguageImports.isPersistentLanguageImport)
         // The language imports of the previous cells are marked, so that the compiler doesn't
         // report again the warnings they get in each later cell, like deprecation ones
         // (see Compiler.carriedOverSectionStart)
@@ -99,10 +120,15 @@ class Preprocessor(
     }
   }
 
+  /**
+   * @param languageImports the code of the language imports of the previous cells, still in
+   *                        effect in `stmts`
+   */
   private def expandStatements(
     stmts: Seq[String],
     wrapperIndex: String,
-    skipEmpty: Boolean
+    skipEmpty: Boolean,
+    languageImports: String
   ): Res[Expanded] =
     stmts match{
       // In the REPL, we do not process empty inputs at all, to avoid
@@ -112,7 +138,7 @@ class Preprocessor(
       // to ensure that when the time comes to cache/load the class it exists
       case Nil if skipEmpty => Res.Skip
       case postSplit =>
-        Res(complete(stmts.mkString(""), wrapperIndex, postSplit))
+        Res(complete(stmts.mkString(""), wrapperIndex, postSplit, languageImports))
 
     }
 
@@ -426,7 +452,7 @@ class Preprocessor(
           case i: untpd.Import => code.substring(i.expr.span.start, i.span.end)
           case _ => sys.error(s"Not an import: $tree") // can't happen
         }
-      val hoisted = languageImports.map("import " + importCode(_))
+      val hoisted = languageImportsCode(code, languageImports)
       val blanked = code.map(c => if (c == '\n' || c == '\r') c else ' ')
       val updatedCode =
         // An empty statement where the import was, rather than just whitespace, so that the
@@ -451,12 +477,37 @@ class Preprocessor(
     Expr
   )
 
+  /**
+   * The code of the language imports of `trees`, the trees of `code`, like
+   * `import scala.language.experimental.captureChecking`
+   */
+  private def languageImportsCode(code: String, trees: List[untpd.Tree]): Seq[String] = {
+    given Context = ctx
+    trees.collect {
+      case i: untpd.Import if LanguageImports.isLanguageImport(i) =>
+        // From the expression of the import, which leaves the `import` keyword out of the
+        // first of the imports of `import a.b, c.d`, to its last selector
+        "import " + code.substring(i.expr.span.start, i.span.end)
+    }
+  }
+
   private def complete(
     code: String,
     resultIndex: String,
-    postSplit: Seq[String]
+    postSplit: Seq[String],
+    languageImports: String
   ): Either[String, Expanded] = {
-    val reParsed = postSplit.map(p => (parse(p), p))
+    // Each statement is parsed with the language imports of the previous cells and of the
+    // statements before it in effect
+    val reParsed = {
+      var languageImports0 = languageImports
+      postSplit.map { p =>
+        val parsed = parse(p, languageImports0)
+        for (trees <- parsed; imp <- languageImportsCode(p, trees))
+          languageImports0 = languageImports0 + System.lineSeparator() + imp
+        (parsed, p)
+      }
+    }
     val errors = reParsed.collect{case (Left(e), _) => e }.flatten
     if (errors.length != 0) Left(errors.mkString(System.lineSeparator()))
     else {

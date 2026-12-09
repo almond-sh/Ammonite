@@ -143,6 +143,8 @@ class Compiler(
           List(new AmmonitePhase(userCodeNestingLevel, userCodeNestingLevel == 2, userCodeOffset)),
           List(new PostTyper)
         )
+      override protected def transformPhases: List[List[Phase]] =
+        CaptureCheckingWrappers.around(super.transformPhases)
 
   // Originally adapted from
   // https://github.com/lampepfl/dotty/blob/3.0.0-M3/

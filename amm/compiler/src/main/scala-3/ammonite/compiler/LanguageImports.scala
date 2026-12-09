@@ -1,10 +1,13 @@
 package ammonite.compiler
 
+import ammonite.compiler.internal.CompilerInternals
 import ammonite.util.{ImportData, Name}
 
 import dotty.tools.dotc
 import dotc.ast.untpd
-import dotc.core.Contexts.Context
+import dotc.core.Contexts.{ctx, Context}
+import dotc.core.Symbols.NoSymbol
+import dotc.util.SourceFile
 
 /**
  * Language imports (`import scala.language.experimental.captureChecking`,
@@ -58,5 +61,50 @@ object LanguageImports {
     tree match {
       case i: untpd.Import => untpd.languageImport(i.expr).isDefined
       case _ => false
+    }
+
+  /**
+   * Code enabling the language features that change the way code is parsed, like capture
+   * checking (`T^`, `->`, `update def`, ...), `tracked` parameters, or multiple spreads in
+   * calls.
+   *
+   * Feature names unknown to the compiler (which may be an older one) are fine here: the
+   * parser doesn't check them.
+   */
+  val parsingFeatures: String =
+    Seq(
+      "import scala.language.postfixOps",
+      "import scala.language.experimental.{captureChecking, erasedDefinitions, " +
+        "methodBlockEndMarkers, modularity, multiSpreads, relaxedLambdaSyntax, subCases}"
+    ).mkString(System.lineSeparator())
+
+  /**
+   * A context in which the language imports of `imports`, code like
+   * `import scala.language.experimental.{a, b}`, are in effect, like they would be in code
+   * following them.
+   *
+   * Some language imports change the way the code that follows them is parsed (capture
+   * checking, `modularity`, source versions, ...). Code parsed on its own, like that of a
+   * single statement or cell, needs those of earlier statements or cells. Dotty's parser keeps
+   * track of them itself, in `ctx.compilationUnit` for some of them, and in the import
+   * context of its scanner for the others. Having it parse `imports` takes care of both,
+   * whatever the dotty version: the compilation unit of `ctx` gets updated, and the returned
+   * context, derived from `ctx`, has the imports. Parse code with the returned context.
+   */
+  def enable(imports: String)(using Context): Context =
+    if (imports.trim.isEmpty) ctx
+    else {
+      val source = SourceFile.virtual("<language-imports>", imports)
+      // These imports went through the compiler already, or their errors are reported
+      // when it compiles the code that has them
+      val localCtx = ctx.fresh.setReporter(Compiler.newStoreReporter()).withSource(source)
+      val parser = CompilerInternals.parserMaker.parser(source)(using localCtx)
+      val stats = parser.blockStatSeq(outermost = true)
+      // Like the parser does for the language imports it parses (see Parser.mkImport)
+      stats.foldLeft(ctx) {
+        case (c, imp: untpd.Import) if untpd.languageImport(imp.expr).isDefined =>
+          c.importContext(imp, NoSymbol)
+        case (c, _) => c
+      }
     }
 }

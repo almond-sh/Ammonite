@@ -605,6 +605,187 @@ object ImportTests extends TestSuite {
           n: Int = 2
         """)
       }
+      test("captureChecking") {
+        // Capture checking changes the way code is parsed (`Logger^`, `() ->{l} Unit`), in the
+        // commands that follow its import too
+        val minorOpt = check.scalaVersion.split('.') match {
+          case Array("3", minor, _*) => Some(minor.toInt)
+          case _ => None
+        }
+        if (!minorOpt.exists(_ >= 10)) "N/A"
+        else check.session("""
+          @ import language.experimental.captureChecking
+          import language.experimental.captureChecking
+
+          @ class Logger extends caps.SharedCapability { def log(s: String): Int = s.length }
+          defined class Logger
+
+          @ def lazyLog(l: Logger^, s: String): () ->{l} Int = () => l.log(s)
+          defined function lazyLog
+
+          @ def withLogger[T](op: Logger^ => T): T = op(new Logger)
+          defined function withLogger
+
+          @ val n = withLogger(l => lazyLog(l, "abc")())
+          n: Int = 3
+
+          @ withLogger(l => lazyLog(l, "abc"))
+          error: Capability `l` outlives its scope
+
+          @ def f(g: Int -> Int, l: Logger^) = l.log("") + g(1)
+          defined function f
+
+          @ val m = withLogger(l => f(_ + 1, l))
+          m: Int = 2
+        """)
+      }
+      test("captureCheckingValues") {
+        // Capture checking exempts the definitions of the REPL from some of its checks, which
+        // would otherwise require explicit types and uses clauses everywhere, and prevent
+        // cells from keeping capabilities in vals altogether
+        val minorOpt = check.scalaVersion.split('.') match {
+          case Array("3", minor, _*) => Some(minor.toInt)
+          case _ => None
+        }
+        if (!minorOpt.exists(_ >= 10)) "N/A"
+        else check.session("""
+          @ import language.experimental.captureChecking
+          import language.experimental.captureChecking
+
+          @ class Logger extends caps.SharedCapability { def log(s: String): Int = s.length }
+          defined class Logger
+
+          @ val l = new Logger
+          l: Logger = ?
+
+          @ def f(x: Logger^): () ->{x} Int = () => x.log("abc")
+          defined function f
+
+          @ val g = f(l)
+          g: () ->{l} Int = ?
+
+          @ g()
+          res5: Int = 3
+
+          @ class Foo { def m() = l.log("ab") }
+          defined class Foo
+
+          @ new Foo().m()
+          res7: Int = 2
+
+          @ class Bar(val lg: Logger) { def m() = lg.log("a") }
+          defined class Bar
+
+          @ val b = Bar(l)
+          b: Bar = ?
+
+          @ b.m()
+          res10: Int = 1
+
+          @ def withLogger[T](op: Logger^ => T): T = op(new Logger)
+          defined function withLogger
+
+          @ val leaked = withLogger(l2 => () => l2.log("leak"))
+          error: Capability `l2` outlives its scope
+        """)
+      }
+      test("separationChecking") {
+        val minorOpt = check.scalaVersion.split('.') match {
+          case Array("3", minor, _*) => Some(minor.toInt)
+          case _ => None
+        }
+        if (!minorOpt.exists(_ >= 10)) "N/A"
+        else check.session("""
+          @ import language.experimental.separationChecking
+          import language.experimental.separationChecking
+
+          @ class Ref(init: Int) extends caps.Mutable {
+          @   private var v = init
+          @   def get: Int = v
+          @   update def set(x: Int): Unit = v = x
+          @ }
+          defined class Ref
+
+          @ def swap(a: Ref^, b: Ref^): Unit = { val t = a.get; a.set(b.get); b.set(t) }
+          defined function swap
+
+          @ val x = Ref(1)
+          x: Ref = ?
+
+          @ val y = Ref(2)
+          y: Ref = ?
+
+          @ swap(x, y)
+
+          @ val xy = (x.get, y.get)
+          xy: (Int, Int) = (2, 1)
+
+          @ swap(x, x)
+          error: Separation failure
+        """)
+      }
+      test("parsing") {
+        // Like capture checking, other language features change the way code is parsed, but
+        // the parser keeps track of them differently
+        val minorOpt = check.scalaVersion.split('.') match {
+          case Array("3", minor, _*) => Some(minor.toInt)
+          case _ => None
+        }
+        if (!minorOpt.exists(_ >= 10)) "N/A"
+        else check.session("""
+          @ import scala.language.experimental.{modularity, multiSpreads}
+          import scala.language.experimental.{modularity, multiSpreads}
+
+          @ class C(tracked val n: Int)
+          defined class C
+
+          @ val c = C(2)
+          c: C{val n: 2} = ?
+
+          @ val m: 2 = c.n
+          m: 2 = 2
+
+          @ def sum(xs: Int*) = xs.sum
+          defined function sum
+
+          @ val a = Seq(1, 2); val b = Seq(3)
+          a: Seq[Int] = List(1, 2)
+          b: Seq[Int] = List(3)
+
+          @ sum(a*, b*)
+          res6: Int = 6
+        """)
+      }
+      test("erased") {
+        // Erased definitions can't be referenced by the code printing values
+        val minorOpt = check.scalaVersion.split('.') match {
+          case Array("3", minor, _*) => Some(minor.toInt)
+          case _ => None
+        }
+        if (!minorOpt.exists(_ >= 10)) "N/A"
+        else check.session("""
+          @ import scala.language.experimental.erasedDefinitions
+          import scala.language.experimental.erasedDefinitions
+
+          @ erased val e: Int = 3
+          e: Int = <erased>
+
+          @ class Ev extends compiletime.Erased
+          defined class Ev
+
+          @ def needsEv(n: Int)(using Ev) = n
+          defined function needsEv
+
+          @ given Ev = new Ev
+          given_Ev: Ev = <given>
+
+          @ val ev = new Ev
+          ev: Ev = <erased>
+
+          @ needsEv(2)
+          res6: Int = 2
+        """)
+      }
       test("deprecated") {
         // Scala 3.10 warns about imports of namedTuples, standard since 3.7. The warning is
         // only shown in the command the import is in, not in the ones it's carried over to.
